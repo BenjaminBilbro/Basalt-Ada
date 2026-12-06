@@ -242,23 +242,47 @@ inline void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y,
     for (int i = 0; i < nblocks; ++i) {
         const uint8_t* blk = row + (size_t) i * Fmt32<TY>::bytes;
         rows_ahead(blk + prefetch_ahead);
-        __m256i acci[NT];
-        for (int t = 0; t < NT; ++t) acci[t] = _mm256_setzero_si256();
-        for (int j = 0; j < 4; ++j) {
-            for (int half = 0; half < 2; ++half) {
-                __m256i g, sgn, sc;
-                Fmt32<TY>::decode(blk, j, half, g, sgn, sc);
-                const int off = 64 * j + 32 * half;
+        if constexpr (NT <= 3) {
+            __m256i acc0[NT], acc1[NT];
+            for (int t = 0; t < NT; ++t) { acc0[t] = _mm256_setzero_si256(); acc1[t] = _mm256_setzero_si256(); }
+            for (int j = 0; j < 4; ++j) {
+                __m256i g0, sgn0, sc0, g1, sgn1, sc1;
+                Fmt32<TY>::decode(blk, j, 0, g0, sgn0, sc0);
+                const int off0 = 64 * j;
                 for (int t = 0; t < NT; ++t) {
-                    const __m256i yv = _mm256_loadu_si256((const __m256i*) (y[t][i].qs + off));
-                    const __m256i ys = _mm256_sign_epi8(yv, sgn);
-                    acci[t] = iq_acc(acci[t], _mm256_maddubs_epi16(g, ys), sc);
+                    const __m256i yv = _mm256_loadu_si256((const __m256i*) (y[t][i].qs + off0));
+                    acc0[t] = iq_acc(acc0[t], _mm256_maddubs_epi16(g0, _mm256_sign_epi8(yv, sgn0)), sc0);
+                }
+                Fmt32<TY>::decode(blk, j, 1, g1, sgn1, sc1);
+                const int off1 = 64 * j + 32;
+                for (int t = 0; t < NT; ++t) {
+                    const __m256i yv = _mm256_loadu_si256((const __m256i*) (y[t][i].qs + off1));
+                    acc1[t] = iq_acc(acc1[t], _mm256_maddubs_epi16(g1, _mm256_sign_epi8(yv, sgn1)), sc1);
                 }
             }
+            const float dx = Exact ? h2f(u16(blk)) : h2f(u16(blk)) * Fmt32<TY>::K;
+            for (int t = 0; t < NT; ++t)
+                accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d),
+                                          _mm256_cvtepi32_ps(_mm256_add_epi32(acc0[t], acc1[t])), accf[t]);
+        } else {
+            __m256i acci[NT];
+            for (int t = 0; t < NT; ++t) acci[t] = _mm256_setzero_si256();
+            for (int j = 0; j < 4; ++j) {
+                for (int half = 0; half < 2; ++half) {
+                    __m256i g, sgn, sc;
+                    Fmt32<TY>::decode(blk, j, half, g, sgn, sc);
+                    const int off = 64 * j + 32 * half;
+                    for (int t = 0; t < NT; ++t) {
+                        const __m256i yv = _mm256_loadu_si256((const __m256i*) (y[t][i].qs + off));
+                        const __m256i ys = _mm256_sign_epi8(yv, sgn);
+                        acci[t] = iq_acc(acci[t], _mm256_maddubs_epi16(g, ys), sc);
+                    }
+                }
+            }
+            const float dx = Exact ? h2f(u16(blk)) : h2f(u16(blk)) * Fmt32<TY>::K;
+            for (int t = 0; t < NT; ++t)
+                accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d), _mm256_cvtepi32_ps(acci[t]), accf[t]);
         }
-        const float dx = Exact ? h2f(u16(blk)) : h2f(u16(blk)) * Fmt32<TY>::K;
-        for (int t = 0; t < NT; ++t)
-            accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d), _mm256_cvtepi32_ps(acci[t]), accf[t]);
     }
     if constexpr (Exact) {
         for (int t = 0; t < NT; ++t) res[t] = Fmt32<TY>::K * hsum8_ggml(accf[t]);
@@ -614,15 +638,25 @@ void gu_rows_nt(int nt, const uint8_t* blob, size_t gu_row, size_t up_off, int n
 template <int TY, int M, bool Exact = false>
 void dot_rows_nt(int nt, const uint8_t* w, size_t row_bytes, int n, const void* const* act, float* const* out, int r0,
                  int r1) {
-    for (int t0 = 0; t0 < nt; t0 += 4) {
-        const int k = nt - t0 < 4 ? nt - t0 : 4;
+    if (nt <= 0 || r0 >= r1) return;
+    constexpr bool kCap4 = (M == 1);
+    for (int t0 = 0; t0 < nt;) {
+        const int rem = nt - t0;
+        const int k = kCap4 ? (rem < 4 ? rem : 4) : (rem >= 7 ? 4 : rem);
         switch (k) {
             case 1: dot_rows<TY, 1, M, Exact>(w, row_bytes, n, act + t0, out + t0, r0, r1); break;
             case 2: dot_rows<TY, 2, M, Exact>(w, row_bytes, n, act + t0, out + t0, r0, r1); break;
             case 3: dot_rows<TY, 3, M, Exact>(w, row_bytes, n, act + t0, out + t0, r0, r1); break;
             case 4: dot_rows<TY, 4, M, Exact>(w, row_bytes, n, act + t0, out + t0, r0, r1); break;
+            case 5:
+                if constexpr (!kCap4) dot_rows<TY, 5, M, Exact>(w, row_bytes, n, act + t0, out + t0, r0, r1);
+                break;
+            case 6:
+                if constexpr (!kCap4) dot_rows<TY, 6, M, Exact>(w, row_bytes, n, act + t0, out + t0, r0, r1);
+                break;
             default: break;
         }
+        t0 += k;
     }
 }
 

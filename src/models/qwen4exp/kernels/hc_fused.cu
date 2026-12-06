@@ -1277,6 +1277,7 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
     }
 
     // the next read's weights into L2, then the counters back to zero once every CTA is through
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     if (tid == 0) {
 #pragma unroll
         for (int r = 0; r < 4; ++r) {
@@ -1285,6 +1286,17 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
             if (hi16 > lo16) prefetch_l2((const char*) a.pf[r] + lo16 * 16, (hi16 - lo16) * 16);
         }
     }
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    // sm_80/sm_89: stride 128-byte L2 prefetches across all threads in the CTA (RTX 4090 has 72 MB L2)
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        if (a.pf[r] == nullptr || a.pf_bytes[r] < 16) continue;
+        const size_t n16 = a.pf_bytes[r] / 16, lo = ((size_t) b * n16 / nb) * 16, hi = ((size_t) (b + 1) * n16 / nb) * 16;
+        const char* c = (const char*) a.pf[r];
+        for (size_t o = lo + (size_t) tid * 128; o < hi; o += (size_t) (WARPS * 32) * 128)
+            asm volatile("prefetch.global.L2 [%0];" ::"l"(c + o));
+    }
+#endif
     stamp<DBG>(dbg, b, 7, tid);
     if (tid == 0) {
         __threadfence();

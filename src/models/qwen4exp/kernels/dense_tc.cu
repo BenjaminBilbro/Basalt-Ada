@@ -1017,6 +1017,11 @@ __global__ void __launch_bounds__(32) dense_tc_l2_kernel(const uint8_t* __restri
     }
     pdl_launch_dependents();
     pdl_wait();
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const size_t n16 = bytes / 16, lo = ((size_t) blockIdx.x * n16 / gridDim.x) * 16,
+                 hi = ((size_t) (blockIdx.x + 1) * n16 / gridDim.x) * 16;
+    for (size_t o = lo + (size_t) threadIdx.x * 128; o < hi; o += 32 * 128)
+        asm volatile("prefetch.global.L2 [%0];" ::"l"(w + o));
 #endif
 }
 
