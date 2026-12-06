@@ -189,8 +189,12 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
     stamp(step, 1);
     if (v_.dflash2_ != nullptr && (!loop_adapter().loaded() || loop_adapter().step(step).is_final_pass)) {
         if (const int slot = v_.dflash2_->tap_slot((int) l); slot >= 0) {
-            cudaMemcpyAsync(v_.dflash2_->verify_tap_ptr(slot), v_.mixed_,
-                            (size_t) n * (size_t) N * sizeof(float), cudaMemcpyDeviceToDevice, cs);
+            if (v_.dflash2_->tap_hc_mean()) {
+                hc_mean_f32(Rt(0), v_.dflash2_->verify_tap_ptr(slot), N, (int) HC, n, cs);
+            } else {
+                cudaMemcpyAsync(v_.dflash2_->verify_tap_ptr(slot), v_.mixed_,
+                                (size_t) n * (size_t) N * sizeof(float), cudaMemcpyDeviceToDevice, cs);
+            }
         }
     }
     if (gs_ring) {
@@ -342,7 +346,11 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
         ra.stats = v_.dm_->wstat;
         ra.peer_cap = 0;
         ra.rows = v_.dm_->rq != nullptr || v_.dm_->warm != nullptr;
-        if (v_.dm_->stage_src != nullptr && v_.batch_rec_) {   // batch windows: many rows, many misses
+        const bool stage_solo = [] {
+            if (const char* e = std::getenv("BASALT_DM_STAGE_SOLO")) return e[0] != '0';
+            return !basalt::kernels::cpu::cpu_avx512_ok();
+        }();
+        if (v_.dm_->stage_src != nullptr && (v_.batch_rec_ || stage_solo)) {   // offload excess CPU misses over PCIe
             ra.stage_src = v_.dm_->stage_src + l * g.n_expert;
             ra.stage_k = v_.dm_->stage_k;
         }

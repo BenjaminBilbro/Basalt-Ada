@@ -169,16 +169,26 @@ __device__ void dm_stage_split(const DmRouteArgs& a, const int32_t* s_ids, int32
         return;
     }
     bool el = first && a.stage_src[e] != 0ull;
-    for (int j = 0; el && j < n; ++j)   // a group holds one entry per token
-        if (j != tid && s_ids[j] == e && j / a.k == tid / a.k) el = false;
+    int cnt = 0;
+    for (int j = 0; el && j < n; ++j) {   // a group holds one entry per token; count token multiplicity
+        if (s_ids[j] == e) {
+            if (j != tid && j / a.k == tid / a.k) el = false;
+            else if (s_kind[j] < 0) ++cnt;
+        }
+    }
     __syncthreads();
-    if (tid < kDmCap) q[tid] = el;
+    if (tid < kDmCap) q[tid] = el ? cnt : 0;
     __syncthreads();
     bool st = false;
     if (el) {
-        int after = 0;
-        for (int j = tid + 1; j < n; ++j) after += q[j];
-        st = after < k;
+        // Rank eligible misses by highest token multiplicity first (tie-break: later routing index), so 1 PCIe blob
+        // serves multiple tokens while single-token misses stay on the CPU pool.
+        int better = 0;
+        for (int j = 0; j < n; ++j) {
+            const int qj = q[j];
+            if (qj > cnt || (qj == cnt && j > tid)) ++better;
+        }
+        st = better < k;
     }
     __syncthreads();
     if (tid < kDmCap) q[tid] = st;
