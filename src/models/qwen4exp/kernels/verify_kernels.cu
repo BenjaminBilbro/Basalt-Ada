@@ -10,6 +10,7 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/core/draft_cum.hpp"
 
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -1324,6 +1325,43 @@ namespace { __global__ void gpu_stamp_kernel(unsigned long long* buf, int i) {
 } }
 void gpu_stamp(unsigned long long* buf, int i, void* stream) {
     gpu_stamp_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(buf, i);
+}
+
+namespace {
+__global__ void hc_mean_f32_kernel(const float* __restrict__ R, float* __restrict__ dst, int64_t n_embd, int hc) {
+    const int64_t c = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= n_embd) return;
+    const int64_t t = (int64_t) blockIdx.y;
+    const float* base = R + t * (int64_t) hc * n_embd + c;
+    float s = 0.0f;
+    for (int h = 0; h < hc; ++h) s += base[(int64_t) h * n_embd];
+    dst[t * n_embd + c] = s * (1.0f / (float) hc);
+}
+__global__ void hc_mean_bf16_kernel(const float* __restrict__ R, uint16_t* __restrict__ dst, int64_t n_embd, int hc) {
+    const int64_t c = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= n_embd) return;
+    const int64_t t = (int64_t) blockIdx.y;
+    const float* base = R + t * (int64_t) hc * n_embd + c;
+    float s = 0.0f;
+    for (int h = 0; h < hc; ++h) s += base[(int64_t) h * n_embd];
+    const __nv_bfloat16 b = __float2bfloat16_rn(s * (1.0f / (float) hc));
+    uint16_t u;
+    std::memcpy(&u, &b, sizeof u);
+    dst[t * n_embd + c] = u;
+}
+}  // namespace
+
+void hc_mean_f32(const float* R, float* dst, int64_t n_embd, int hc, int n_tok, void* stream) {
+    if (n_tok <= 0 || n_embd <= 0 || hc <= 0) return;
+    hc_mean_f32_kernel<<<dim3((unsigned) ((n_embd + 255) / 256), (unsigned) n_tok), 256, 0,
+                         (cudaStream_t) stream>>>(R, dst, n_embd, hc);
+    check("hc_mean_f32");
+}
+void hc_mean_bf16(const float* R, uint16_t* dst, int64_t n_embd, int hc, int n_tok, void* stream) {
+    if (n_tok <= 0 || n_embd <= 0 || hc <= 0) return;
+    hc_mean_bf16_kernel<<<dim3((unsigned) ((n_embd + 255) / 256), (unsigned) n_tok), 256, 0,
+                          (cudaStream_t) stream>>>(R, dst, n_embd, hc);
+    check("hc_mean_bf16");
 }
 
 }  // namespace basalt::kernels

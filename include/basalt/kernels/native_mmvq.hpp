@@ -73,6 +73,9 @@ void native_q8_planes_mmvq(const void* planes, const void* x_q8_1, float* y, int
                            void* stream, float softcap = 0.0f);
 void native_q8_planes_mmvq_segments(const void* planes, int total_rows, const Q80Segments& seg, int n_in, int ncols,
                                     void* stream);
+/// Q8_0 planar rows picked by id: y[j * n_rows + r] = weight row rows[r] times column j; negative id writes -inf.
+bool native_q8_planes_mmvq_rows(const void* planes, int total_rows, const int32_t* rows, const void* x_q8_1, float* y,
+                                int n_in, int n_rows, int ncols, void* stream);
 
 // Q8_0 rows picked by id, on int8 tensor cores: y[j * n_rows + r] = weight row rows[r] (device ids) times column j, the
 // bits native_mmvq gives that row in exact mode at any column count; a negative id writes -inf. n_in a multiple of 32,
@@ -113,6 +116,9 @@ void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
 /// row's output of native_q6_k_mmvq.
 void native_q6_k_mmvq_rows(const void* weights, const int32_t* rows, const void* x_q8_1, float* y, int n_in, int n_out,
                            void* stream);
+/// Multi-column (1 <= ncols <= 8) Q6_K over selected rows: negative row ids write -inf.
+bool native_q6_k_mmvq_rows_multi(const void* weights, const int32_t* rows, const void* x_q8_1, float* y, int n_in,
+                                 int n_rows, int ncols, void* stream);
 
 void native_q4_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream);

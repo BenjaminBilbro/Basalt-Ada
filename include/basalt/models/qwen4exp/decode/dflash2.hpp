@@ -44,6 +44,9 @@ public:
     int max_drafts() const { return std::max(0, block_size_ - 1); }
     int sliding_window() const { return sliding_window_; }
     int tap_slot(int layer) const;
+    /// True when the drafter was trained on the mean of the HC residual streams (e.g. Flash-Next non-causal DFlash2)
+    /// rather than the learned attention HC mixed input (e.g. Qwen4-35B-A3B causal DFlash2).
+    bool tap_hc_mean() const { return tap_hc_mean_; }
 
     /// Device pointer [max_verify_S][hidden_size] written by Verifier on tapped layers.
     float* verify_tap_ptr(int slot);
@@ -54,6 +57,9 @@ public:
     /// Tap BF16 mixed residuals during batched prefill, keeping only [max(0, prompt_end - sliding_window), prompt_end).
     bool prefill_tap_bf16(int slot, const uint16_t* mixed_bf, int64_t T, int64_t p0, int64_t prompt_end,
                           cudaStream_t stream, std::string& err);
+    /// Tap mean of HC residual streams `R` ([T, hc, hidden_size]) as BF16 during batched prefill.
+    bool prefill_tap_hc_mean(int slot, const float* R, int hc, int64_t T, int64_t p0, int64_t prompt_end,
+                             cudaStream_t stream, std::string& err);
 
     /// Commit the overlapping tail of prefill chunk [p0, p0 + T) into DFlash2 KV.
     bool commit_prefill(int64_t p0, int64_t T, int64_t prompt_end, cudaStream_t stream, std::string& err);
@@ -114,6 +120,7 @@ private:
     int ring_cap_ = 2064;
     int block_size_ = 8;
     bool is_causal_ = true;
+    bool tap_hc_mean_ = false;
     float rope_theta_ = 10000000.0f;
     float eps_ = 1e-6f;
     int32_t mask_token_id_ = 248077;

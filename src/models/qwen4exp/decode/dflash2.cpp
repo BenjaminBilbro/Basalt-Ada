@@ -1,4 +1,5 @@
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
+#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 
 #include "basalt/core/pinned.hpp"
 #include "basalt/kernels/logprobs.hpp"
@@ -246,6 +247,8 @@ bool QfnDflash2::load(const ModelFile& mf, const ModelGeometry& g, const NativeH
     block_size_ = get_i("block_size", 8);
     const Json* causal_j = df->get("is_causal");
     is_causal_ = causal_j ? causal_j->b : true;
+    tap_hc_mean_ = !is_causal_;
+    if (const char* e = std::getenv("BASALT_DFLASH2_TAP_MEAN")) tap_hc_mean_ = e[0] != '0';
     rope_theta_ = get_f("rope_theta", 10000000.0f);
     eps_ = get_f("rms_norm_eps", 1e-6f);
     mask_token_id_ = get_i("mask_token_id", 248077);
@@ -434,16 +437,19 @@ bool QfnDflash2::load(const ModelFile& mf, const ModelGeometry& g, const NativeH
     d_gate_ = (float*) dev_alloc((size_t) block_size_ * (size_t) intermediate_size_ * sizeof(float), err);
     d_up_ = (float*) dev_alloc((size_t) block_size_ * (size_t) intermediate_size_ * sizeof(float), err);
     d_h_ = (float*) dev_alloc((size_t) block_size_ * (size_t) intermediate_size_ * sizeof(float), err);
-    // Decide head scoring mode (#1423): Listed (4.9x faster, ~1.5 MiB) when Q8_0 non-planar head is available.
-    // Uses pack's `mtp/draft_vocab` if present, otherwise default BPE base (40,960) + special tail (320) + 1,024 ctx rows.
+    // Decide head scoring mode (#1423): Listed (~6x faster, saves ~5.8 MiB logits) when Q8_0 (raw or planar) or Q6_K
+    // head is available. Uses pack's `mtp/draft_vocab` if present, else default BPE base (40,960) + special tail (320) + 1,024 ctx.
     head_mode_ = Dflash2Head::Whole;
     n_base_ = 0;
     n_scored_ = n_vocab_;
     int cc_major = 0;
     cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev);
-    const bool q80_rows_ok = !env_head_whole() && cc_major >= 8 && head_->type() == 8 && !head_->planes() &&
-                             hidden_size_ >= 1024 && (hidden_size_ % 32) == 0;
-    if (q80_rows_ok) {
+    const bool q80_raw_ok = head_->type() == 8 && !head_->planes() && cc_major >= 8 &&
+                            hidden_size_ >= 1024 && (hidden_size_ % 32) == 0;
+    const bool q80_pln_ok = head_->type() == 8 && head_->planes() && cc_major >= 8 && (hidden_size_ % 256) == 0;
+    const bool q6k_ok = head_->type() == 14 && (hidden_size_ % 256) == 0;
+    const bool listed_ok = !env_head_whole() && (q80_raw_ok || q80_pln_ok || q6k_ok);
+    if (listed_ok) {
         std::vector<int32_t> base_ids;
         if (mf.find("mtp/draft_vocab") != nullptr) {
             if (!dflash2_read_list(mf.range("mtp/draft_vocab"), n_vocab_, selector_top_k_, base_ids, err)) {
@@ -758,6 +764,27 @@ bool QfnDflash2::prefill_tap_bf16(int slot, const uint16_t* mixed_bf, int64_t T,
     return true;
 }
 
+bool QfnDflash2::prefill_tap_hc_mean(int slot, const float* R, int hc, int64_t T, int64_t p0, int64_t prompt_end,
+                                     cudaStream_t stream, std::string& err) {
+    if (!loaded_ || slot < 0 || slot >= (int) prefill_tap_.size()) return true;
+    const int64_t keep_from = std::max<int64_t>(0, prompt_end - sliding_window_);
+    const int64_t ov_a = std::max(p0, keep_from);
+    const int64_t ov_b = std::min(p0 + T, prompt_end);
+    if (ov_a >= ov_b) return true;
+    const int64_t count = ov_b - ov_a;
+    const int64_t src_off = ov_a - p0;
+    const int64_t dst_off = ov_a - keep_from;
+    if (dst_off < 0 || dst_off + count > sliding_window_) {
+        err = "dflash2 prefill_tap_hc_mean: tail slice out of bounds";
+        return false;
+    }
+    basalt::kernels::hc_mean_bf16(
+        R + (size_t) src_off * (size_t) hc * (size_t) hidden_size_,
+        prefill_tap_[(size_t) slot] + (size_t) dst_off * (size_t) hidden_size_,
+        hidden_size_, hc, (int) count, stream);
+    return true;
+}
+
 bool QfnDflash2::commit_prefill(int64_t p0, int64_t T, int64_t prompt_end, cudaStream_t stream, std::string& err) {
     if (!loaded_) return true;
     if (!join_commit(stream, err)) return false;
@@ -886,8 +913,16 @@ void QfnDflash2::draft_head(int n_draft, cudaStream_t stream, bool& head_ok) {
     wg::norm_pack(d_x_ + H, norm_, eps_, H, n_draft, d_act_, d_xn_, stream);
     if (head_mode_ == Dflash2Head::Listed) {
         basalt::kernels::native_quantize_q8_1(d_xn_, d_head_xq_, H, n_draft, stream);
-        head_ok = basalt::kernels::native_q8_0_mmvq_rows(head_->weights(), d_row_ids_, d_head_xq_,
-                                                         d_logits_, H, n_scored_, n_draft, stream);
+        if (head_->type() == 14) {
+            head_ok = basalt::kernels::native_q6_k_mmvq_rows_multi(head_->weights(), d_row_ids_, d_head_xq_,
+                                                                   d_logits_, H, n_scored_, n_draft, stream);
+        } else if (head_->planes()) {
+            head_ok = basalt::kernels::native_q8_planes_mmvq_rows(head_->weights(), n_vocab_, d_row_ids_, d_head_xq_,
+                                                                  d_logits_, H, n_scored_, n_draft, stream);
+        } else {
+            head_ok = basalt::kernels::native_q8_0_mmvq_rows(head_->weights(), d_row_ids_, d_head_xq_,
+                                                             d_logits_, H, n_scored_, n_draft, stream);
+        }
     } else {
         std::string ignored;
         head_ok = head_->run_rows(d_xn_, n_draft, d_head_xq_, d_logits_, stream, ignored);

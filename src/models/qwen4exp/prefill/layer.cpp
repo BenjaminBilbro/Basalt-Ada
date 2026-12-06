@@ -60,7 +60,11 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                half == 0 ? nullptr : m.mixed, m.mixed_bf, m.mixed_h, T, m.cs);
         if (half == 0 && owner.dflash2_ != nullptr && (!looped || lstep->is_final_pass)) {
             if (const int slot = owner.dflash2_->tap_slot((int) l); slot >= 0) {
-                if (!owner.dflash2_->prefill_tap_bf16(slot, m.mixed_bf, T, p0, run.pos0 + run.n, m.cs, err)) return false;
+                if (owner.dflash2_->tap_hc_mean()) {
+                    if (!owner.dflash2_->prefill_tap_hc_mean(slot, m.R, (int) g.hc, T, p0, run.pos0 + run.n, m.cs, err)) return false;
+                } else {
+                    if (!owner.dflash2_->prefill_tap_bf16(slot, m.mixed_bf, T, p0, run.pos0 + run.n, m.cs, err)) return false;
+                }
             }
         }
         if (!bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err)) return false;
