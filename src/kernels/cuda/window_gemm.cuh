@@ -52,7 +52,8 @@ struct Cfg {
     static constexpr int kThreads = 32 * NM * RS / 16;   // with one 16-row tile per warp
     static constexpr int CB = F == (int) Format::Q8 ? CH : F == (int) Format::Bf16 ? 2 * CH : CH / 2;   // weight bytes per row per chunk
     static constexpr int P = CB / 16;                                        // 16-byte pieces per row per chunk
-    static constexpr int SB = F == (int) Format::Nvfp4 ? (CH / 64) * RS * 4 : F == (int) Format::Q8 ? RS * (CH / 16) : 0;   // scale bytes per matrix per chunk
+    static constexpr int SB = F == (int) Format::Nvfp4 ? (CH / 64) * RS * 4
+                            : (F == (int) Format::Q8 || F == (int) Format::Q4) ? RS * (CH / 16) : 0;   // scale bytes per matrix per chunk
     static constexpr int MB = RS * CB + SB;                                  // bytes per matrix per stage
     static constexpr int kStage = NM * MB;
     static constexpr int kSmem = ST * kStage;
@@ -93,6 +94,14 @@ __device__ __forceinline__ unsigned s8x2_bf16(unsigned x) {
     asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(h) : "f"(f1), "f"(f0));
     return h;
 }
+// two 4-bit offset-8 codes in low byte of x (low nibble first, high nibble second) as bf16x2, exact
+__device__ __forceinline__ unsigned q4x2_bf16(unsigned x) {
+    const float f0 = __int_as_float(0x4B000000 | (x & 0xfu)) - 8388616.0f;
+    const float f1 = __int_as_float(0x4B000000 | ((x >> 4) & 0xfu)) - 8388616.0f;
+    unsigned h;
+    asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(h) : "f"(f1), "f"(f0));
+    return h;
+}
 __device__ __forceinline__ unsigned bf16x2_mul(unsigned a, unsigned b) {
     return basalt::kernels::bf16x2_mul(a, b);
 }
@@ -105,7 +114,7 @@ __device__ __forceinline__ uint4 ld_nc16(const void* p) {
 template <int F, int RS, int NM, int CH, int ST, int NT, int MW>
 __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads / MW, 1) wgemm_kernel(const Args a) {
     using C = Cfg<F, RS, NM, CH, ST>;
-    constexpr bool kBf16 = F == (int) Format::Bf16, kQ8 = F == (int) Format::Q8;
+    constexpr bool kBf16 = F == (int) Format::Bf16, kQ8 = F == (int) Format::Q8, kQ4 = F == (int) Format::Q4;
     constexpr int KB = CH / 64;                       // 64-value blocks per chunk
     constexpr int kWarpsPerM = RS / (16 * MW);        // warps per matrix
     constexpr int kThreads = 32 * NM * kWarpsPerM;
@@ -144,7 +153,7 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads / MW, 1) wgem
                 const int64_t row = min(row0 + r, rows - 1);   // rows past the last read the last (not written)
                 cp_async<16>(sm + r * C::CB + ((q ^ swz<F, C::P>(r)) << 4), W + row * row_bytes + kc * C::CB + q * 16);
             }
-            if constexpr (kQ8) {   // each row's CH / 32 fp16 scales of the chunk
+            if constexpr (kQ8 || kQ4) {   // each row's CH / 32 fp16 scales of the chunk
                 const uint8_t* S = a.sp[mat];
                 for (int r = threadIdx.x; r < RS; r += kThreads) {
                     const int64_t row = min(row0 + r, rows - 1);
@@ -279,6 +288,24 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads / MW, 1) wgem
                             a1[s] = bf16x2_mul(s8x2_bf16(u1[s]), sc1);
                             a2[s] = bf16x2_mul(s8x2_bf16(u0[s] >> 16), sc0);
                             a3[s] = bf16x2_mul(s8x2_bf16(u1[s] >> 16), sc1);
+                        }
+                    } else if constexpr (kQ4) {   // values 16c .. 16c + 15: 8 bytes (16 nibbles), half of 32-value block 2b + c / 2
+                        const int pc = 2 * b + (c >> 1), half = (c & 1) * 8;
+                        const uint2 w0 = *(const uint2*) (q0 + ((pc ^ swz<F, C::P>(r0l)) << 4) + half);
+                        const uint2 w1 = *(const uint2*) (q1 + ((pc ^ swz<F, C::P>(r1l)) << 4) + half);
+                        const __half* ss = (const __half*) (sm + RS * C::CB);
+                        const int jb = 2 * b + (c >> 1);
+                        const unsigned short s0 = __bfloat16_as_ushort(__float2bfloat16_rn(__half2float(ss[r0l * (CH / 32) + jb])));
+                        const unsigned short s1 = __bfloat16_as_ushort(__float2bfloat16_rn(__half2float(ss[r1l * (CH / 32) + jb])));
+                        const unsigned sc0 = s0 | ((unsigned) s0 << 16), sc1 = s1 | ((unsigned) s1 << 16);
+                        const unsigned u0[4] = {w0.x, w0.x >> 16, w0.y, w0.y >> 16};
+                        const unsigned u1[4] = {w1.x, w1.x >> 16, w1.y, w1.y >> 16};
+#pragma unroll
+                        for (int s = 0; s < 4; ++s) {
+                            a0[s] = bf16x2_mul(q4x2_bf16(u0[s]), sc0);
+                            a1[s] = bf16x2_mul(q4x2_bf16(u1[s]), sc1);
+                            a2[s] = bf16x2_mul(q4x2_bf16(u0[s] >> 8), sc0);
+                            a3[s] = bf16x2_mul(q4x2_bf16(u1[s] >> 8), sc1);
                         }
                     } else {
                         const int pc = 2 * b + (c >> 1), half = (c & 1) * 8;

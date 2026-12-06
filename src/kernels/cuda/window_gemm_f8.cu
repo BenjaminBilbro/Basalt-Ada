@@ -43,4 +43,18 @@ const Kernel& q8(int nt) {
     return nt > 4 ? k8 : nt > 2 ? k4 : nt > 1 ? k2 : k1;
 }
 
+const Kernel& q4(int nt) {
+    constexpr int Q = (int) Format::Q4;
+    static const Kernel k1 = make_kernel<Q, RS, 1, CH, ST, 1, MW>(), k2 = make_kernel<Q, RS, 1, CH, ST, 2, MW>(),
+                        k4 = make_kernel<Q, RS, 1, CH, ST, 4, MW>(), k8 = make_kernel<Q, RS, 1, CH, ST, 8, MW>();
+    return nt > 4 ? k8 : nt > 2 ? k4 : nt > 1 ? k2 : k1;
+}
+
+const Kernel& q4_swiglu(int nt) {
+    constexpr int Q = (int) Format::Q4;
+    static const Kernel k1 = make_kernel<Q, RS, 2, CH, ST, 1, MW>(), k2 = make_kernel<Q, RS, 2, CH, ST, 2, MW>(),
+                        k4 = make_kernel<Q, RS, 2, CH, ST, 4, MW>(), k8 = make_kernel<Q, RS, 2, CH, ST, 8, MW>();
+    return nt > 4 ? k8 : nt > 2 ? k4 : nt > 1 ? k2 : k1;
+}
+
 }  // namespace basalt::kernels::wgemm::detail

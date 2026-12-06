@@ -10,6 +10,7 @@
 
 #include <cuda_runtime.h>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -121,6 +122,8 @@ private:
     int block_size_ = 8;
     bool is_causal_ = true;
     bool tap_hc_mean_ = false;
+    bool q4_mode_ = true;
+    basalt::kernels::wgemm::Format wfmt_ = basalt::kernels::wgemm::Format::Q4;
     float rope_theta_ = 10000000.0f;
     float eps_ = 1e-6f;
     int32_t mask_token_id_ = 248077;
@@ -148,6 +151,7 @@ private:
         void* ptr = nullptr;
         int64_t rows = 0;
         int64_t cols = 0;
+        std::unique_ptr<uint8_t[]> host;
     };
     std::vector<PendingQ8> pending_q8_;
 

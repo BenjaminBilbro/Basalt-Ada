@@ -170,10 +170,11 @@ int f8_warps(const Call& c) {
 
 const Kernel& kernel_for(const Call& c, int nt) {
     const bool swiglu = c.epi == Epilogue::SwiGLU;
-    if (c.fmt != Format::Nvfp4 && swiglu) refuse("an FP8 or BF16 SwiGLU pair", c);
+    if (c.fmt != Format::Nvfp4 && c.fmt != Format::Q4 && swiglu) refuse("an FP8, BF16 or Q8 SwiGLU pair", c);
     if (c.fmt == Format::F8) return detail::f8(f8_warps(c), nt);
     if (c.fmt == Format::Bf16) return detail::bf16(nt);
     if (c.fmt == Format::Q8) return detail::q8(nt);
+    if (c.fmt == Format::Q4) return swiglu ? detail::q4_swiglu(nt) : detail::q4(nt);
     return swiglu ? detail::nvfp4_swiglu(nt) : detail::nvfp4(nt);
 }
 
@@ -238,6 +239,36 @@ __global__ void q8_planes_kernel(const uint8_t* __restrict__ src, int64_t rows, 
     sc[1] = blk[1];
 }
 
+// one thread per (row, 32-value block): quantize Q8_0 block -> Q4_0 planes (16 packed nibble bytes + fp16 scale)
+__global__ void q8_to_q4_planes_kernel(const uint8_t* __restrict__ src, int64_t rows, int64_t K, uint8_t* __restrict__ dst) {
+    const int64_t nb = K / 32, i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * nb) return;
+    const int64_t r = i / nb, b = i - r * nb;
+    const uint8_t* blk = src + i * 34;
+    uint16_t dh = (uint16_t) blk[0] | ((uint16_t) blk[1] << 8);
+    const float d8 = __half2float(__ushort_as_half(dh));
+    float amax = 0.0f, max_v = 0.0f;
+    for (int k = 0; k < 32; ++k) {
+        const float v = d8 * (float) static_cast<int8_t>(blk[2 + k]);
+        const float av = fabsf(v);
+        if (av > amax) { amax = av; max_v = v; }
+    }
+    const float d4 = max_v / -8.0f;
+    const float id = d4 != 0.0f ? 1.0f / d4 : 0.0f;
+    uint8_t* codes = dst + r * (K / 2) + b * 16;
+    for (int j = 0; j < 16; ++j) {
+        const float v0 = d8 * (float) static_cast<int8_t>(blk[2 + 2 * j]);
+        const float v1 = d8 * (float) static_cast<int8_t>(blk[2 + 2 * j + 1]);
+        const int q0 = min(15, max(0, (int) (v0 * id + 8.5f)));
+        const int q1 = min(15, max(0, (int) (v1 * id + 8.5f)));
+        codes[j] = (uint8_t) (q0 | (q1 << 4));
+    }
+    const uint16_t d4h = __half_as_ushort(__float2half_rn(d4));
+    uint8_t* sc = dst + rows * (K / 2) + (r * nb + b) * 2;
+    sc[0] = (uint8_t) (d4h & 0xffu);
+    sc[1] = (uint8_t) (d4h >> 8);
+}
+
 }  // namespace
 
 void q8_planes(const void* blocks, int64_t rows, int64_t K, void* planes, void* stream) {
@@ -245,6 +276,13 @@ void q8_planes(const void* blocks, int64_t rows, int64_t K, void* planes, void* 
     const int64_t n = rows * (K / 32);
     q8_planes_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>((const uint8_t*) blocks, rows, K, (uint8_t*) planes);
     check("window gemm: q8 planes");
+}
+
+void q8_to_q4_planes(const void* q8_blocks, int64_t rows, int64_t K, void* q4_planes, void* stream) {
+    if (K % 32 != 0) refuse("Q4 planes of K not a multiple of 32", Call{});
+    const int64_t n = rows * (K / 32);
+    q8_to_q4_planes_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>((const uint8_t*) q8_blocks, rows, K, (uint8_t*) q4_planes);
+    check("window gemm: q8_to_q4_planes");
 }
 
 std::size_t act_bytes(int64_t K) { return (size_t) kRows * K * sizeof(uint16_t); }

@@ -25,10 +25,13 @@ enum class Format {
     Bf16,    // [rows][K]
     Q8,      // Q8_0 in planes: int8 codes [rows][K], then fp16 scales [rows][K / 32] (q8_planes); a code times its scale
              // rounds to bf16
+    Q4,      // Q4_0 in planes: packed 4-bit offset-8 nibbles [rows][K / 2], then fp16 scales [rows][K / 32]
 };
 
 /// Q8_0 blocks (rows x K, ggml's 34-byte blocks) into Q8 planes, the same bytes, `planes` distinct from `blocks`.
 void q8_planes(const void* blocks, int64_t rows, int64_t K, void* planes, void* stream);
+/// Q8_0 blocks (rows x K, 34-byte blocks) quantized to Q4 planes (rows * (K / 32) * 18 bytes), distinct buffers.
+void q8_to_q4_planes(const void* q8_blocks, int64_t rows, int64_t K, void* q4_planes, void* stream);
 
 /// Bytes of a window's activations for K values per row: [16][K] bf16.
 std::size_t act_bytes(int64_t K);
