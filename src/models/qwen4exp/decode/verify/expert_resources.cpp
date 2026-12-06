@@ -255,6 +255,10 @@ bool Verifier::dm_init(std::string& err) {
         d->stage_gen = warm_src_->places_generation() + 1;   // read at the first window
         d->stage_stride = stride;
         d->stage_blocks = 8;
+        if (const char* e = std::getenv("BASALT_DM_STAGE_BLOCKS")) {
+            const int v = std::atoi(e);
+            if (v >= 1 && v <= 64) d->stage_blocks = v;
+        }
         d->stage_min = 1;
         while (d->stage_min < kDmCap && kt[(size_t) d->stage_min] == 0) ++d->stage_min;
         basalt::log::info("basalt verify", "staged PCIe share ON (%d slots, stride %lld, stage_min %d, pool %.1f / link %.1f GB/s)",

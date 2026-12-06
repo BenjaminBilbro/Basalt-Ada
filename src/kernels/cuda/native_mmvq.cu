@@ -1375,6 +1375,60 @@ __global__ void native_q6_k_staged_kernel(const Q6KBlock* __restrict__ w, const 
     q6_k_staged_rows<NCOLS, NB>(w, x, y, n_out, xs, int(blockIdx.x), int(gridDim.x));
 }
 
+// Persistent shared-memory-staged multi-column Q6_K over indexed rows: stages all NCOLS columns of x_q8_1
+// once per CTA in dynamic shared memory, then each warp walks its assigned rows in a grid-stride loop.
+// Negative row ids write -INFINITY without touching weights.
+template<int NCOLS>
+__launch_bounds__(kStagedWarps * WARP, 2)
+__global__ void native_q6_k_staged_rows_kernel(const Q6KBlock* __restrict__ w, const int32_t* __restrict__ rows,
+                                               const Q81Block* __restrict__ x, float* __restrict__ y,
+                                               int n_in, int n_rows) {
+    extern __shared__ float4 xs[];
+    const int lane = int(threadIdx.x), warp = int(threadIdx.y);
+    const int nb = n_in / 256;
+    const int x_stride = n_in / Q8K;
+    pdl_wait();
+    for (int i = warp * WARP + lane; i < nb * NCOLS * WARP; i += kStagedWarps * WARP) {
+        const int L = i % WARP, j = (i / WARP) % NCOLS, kbx = i / (WARP * NCOLS);
+        const Q81Block* xb = x + std::size_t(j) * x_stride + kbx * 8 + 4 * (L / 16) + (L % 16) / 8;
+        xs[i] = make_float4(__int_as_float(reinterpret_cast<const int*>(xb[0].qs)[L % 8]),
+                            __int_as_float(reinterpret_cast<const int*>(xb[2].qs)[L % 8]), __low2float(xb[0].ds),
+                            __low2float(xb[2].ds));
+    }
+    __syncthreads();
+    const int step = int(gridDim.x) * kStagedWarps;
+    for (int row = int(blockIdx.x) * kStagedWarps + warp; row < n_rows; row += step) {
+        const int32_t src_r = rows[row];
+        if (src_r < 0) {
+            if (lane == 0) {
+#pragma unroll
+                for (int j = 0; j < NCOLS; ++j) y[std::size_t(j) * n_rows + row] = -INFINITY;
+            }
+            continue;
+        }
+        const Q6KBlock* wr = w + std::size_t(src_r) * nb;
+        float acc[NCOLS];
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) acc[j] = 0.0f;
+        for (int kbx = 0; kbx < nb; ++kbx) {
+            const Q6Words wv = q6_words(wr + kbx, lane);
+            const float4* xk = xs + kbx * NCOLS * WARP + lane;
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j) {
+                const float4 xv = xk[j * WARP];
+                const int u[2] = {__float_as_int(xv.x), __float_as_int(xv.y)};
+                const float d8[2] = {xv.z, xv.w};
+                acc[j] += q6_q8_dot_sc(wv.vl, wv.vh, u, wv.sc, wv.d, d8);
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) {
+            const float t = warp_sum(acc[j]);
+            if (lane == 0) y[std::size_t(j) * n_rows + row] = t;
+        }
+    }
+}
+
 // The device's SM count, per device.
 int device_sms() {
     static int known[64] = {};
@@ -2244,6 +2298,30 @@ bool native_q6_k_mmvq_rows_multi(const void* weights, const int32_t* rows, const
     const auto* w = static_cast<const Q6KBlock*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
+    const int nb = n_in / 256;
+    const size_t smem = (size_t) nb * (size_t) ncols * WARP * sizeof(float4);
+    const int sms = device_sms();
+    if (sms > 0 && smem <= 48u * 1024u) {
+        const unsigned max_blocks = (unsigned) ((n_rows + kStagedWarps - 1) / kStagedWarps);
+        const unsigned grid = std::min<unsigned>(max_blocks, (unsigned) (sms * 2));
+        auto go_st = [&]<int NC>() {
+            launch_pdl(native_q6_k_staged_rows_kernel<NC>, dim3(grid), dim3(WARP, kStagedWarps), smem, s,
+                       w, rows, x, y, n_in, n_rows);
+        };
+        switch (ncols) {
+        case 1: go_st.template operator()<1>(); break;
+        case 2: go_st.template operator()<2>(); break;
+        case 3: go_st.template operator()<3>(); break;
+        case 4: go_st.template operator()<4>(); break;
+        case 5: go_st.template operator()<5>(); break;
+        case 6: go_st.template operator()<6>(); break;
+        case 7: go_st.template operator()<7>(); break;
+        case 8: go_st.template operator()<8>(); break;
+        default: return false;
+        }
+        launch_check();
+        return true;
+    }
     const unsigned blocks = unsigned((std::size_t(n_rows) + 1) / 2);
     auto go = [&]<int NC>() {
         constexpr int NW = NC <= 4 ? 4 : 2;
