@@ -14,10 +14,16 @@ class Qwen(Dialect):
     effort_turn = "<|im_start|>system\n{}<|im_end|>\n"
     video_pad = "<|video_pad|>"
     video_marker = "<|vision_start|><|video_pad|><|vision_end|>"
-    # chat_template.jinja: tools and several calls per turn, the efforts xhigh/medium/low, a leading system turn,
-    # and `preserve_thinking`
+    # chat_template.jinja: tools and several calls per turn, a leading system turn, and `preserve_thinking`.
+    # Flash-Next takes xhigh/medium/low (and aliases high->xhigh in its own template); Qwen4-35B-A3B takes
+    # xhigh/high/low/off where high is distinct from xhigh.
     caps = {"supports_tool_calls": True, "supports_parallel_tool_calls": True, "supports_reasoning_effort": True,
             "supports_system_role": True, "supports_preserve_reasoning": True}
+
+    def effort_level(self, level):
+        if isinstance(level, int):
+            raise ValueError(f"unknown reasoning effort {level!r}: use none, low, medium, high or max")
+        return "xhigh" if level == "max" else level
 
     def template(self, source):
         return frontend.ChatTemplate(source)
