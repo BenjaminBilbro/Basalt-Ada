@@ -1230,6 +1230,20 @@ class ParallelService(unittest.TestCase):
         code, out = self._post("/v1/slot_release", {"session_id": "s-busy"})
         self.assertEqual((code, out["released"]), (200, 1))         # once free, the same call succeeds
 
+    def test_slot_release_skips_busy_slot_to_free_idle_duplicate(self):
+        """A parent mid-request on slot 0 that also holds an idle duplicate on slot 1 must still be able to free
+        slot 1 without waiting for slot 0's request to finish."""
+        self.start(2)
+        self.engine.claim_slot(0, "s-dual")
+        self.engine.claim_slot(1, "s-dual")
+        self.engine.slot_busy[0] = True
+        code, out = self._post("/v1/slot_release", {"session_id": "s-dual"})
+        self.assertEqual((code, out["released"]), (200, 1))         # idle slot 1 freed even though slot 0 is busy
+        self.assertEqual(self.engine.slot_owner, {0: "s-dual"})     # busy slot 0 keeps its binding
+        code, out = self._post("/v1/slot_release", {"session_id": "s-dual"})
+        self.assertEqual(code, 409)                                 # only busy slot 0 remains -> 409
+        self.assertIn("slot 0 is mid-request", out["error"]["message"])
+
 
 class SessionAffinity(PickSlot):
     """A session header keeps a conversation in its own slot, so the next turn continues the K/V already there."""
