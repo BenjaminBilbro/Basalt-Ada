@@ -934,10 +934,14 @@ class Service:
                    "ctx_used": held.get("ctx", 0), "drafts_offered": held.get("offered"),
                    "drafts_accepted": held.get("accepted"),       # draft counts are the slot's last finished request's
                    "started": None, "path": None, "prompt_ms": None,
+                   # pi addition (2026-12-07, for pi's subagent_parallel scheduler): the session holding this
+                   # slot, from the engine's slot_view; None when the slot has no owner (or the engine predates it).
+                   "session": None,
                    # the engine's own figures of the slot's current or last request (STATS)
                    **cons}
             if view:
                 row["ctx_used"] = view[i]["held"]
+                row["session"] = view[i].get("session")
             if i in by_slot:
                 st, rate = by_slot[i]
                 prompt, gen = int(st.get("prompt_tokens") or 0), int(st.get("generated") or 0)

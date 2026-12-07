@@ -1164,6 +1164,14 @@ class ParallelService(unittest.TestCase):
         self.assertEqual(cm.exception.code, 400)
         self.assertIn("(1024)", cm.exception.read().decode())
 
+    def test_slots_rows_carry_the_holding_session(self):
+        """The whole chain pi's subagent_parallel scheduler reads: a session claimed on the engine must appear
+        as the "session" of its /slots row, other slots None."""
+        self.start(2)
+        self.engine.claim_slot(0, "s1")
+        rows = self.get("/slots")
+        self.assertEqual([r.get("session") for r in rows], ["s1", None])
+
 
 class SessionAffinity(PickSlot):
     """A session header keeps a conversation in its own slot, so the next turn continues the K/V already there."""
@@ -1217,6 +1225,15 @@ class SessionAffinity(PickSlot):
         e.claim_slot(0, "s1")
         e.claim_slot(2, "s1")
         self.assertEqual(e.slot_owner, {0: "s1", 2: "s1"})
+
+    def test_slot_view_names_the_session_holding_each_slot(self):
+        """pi's subagent_parallel scheduler tells its own conversations from foreign ones through /slots: the
+        engine's slot_view must name the session each slot is bound to, None when unowned."""
+        e = self.engine(3)
+        self.assertEqual([v["session"] for v in e.slot_view()], [None, None, None])
+        e.claim_slot(1, "s1")
+        e.claim_slot(2, "s1")
+        self.assertEqual([v["session"] for v in e.slot_view()], [None, "s1", "s1"])
 
     def test_a_sessions_own_slots_are_picked_by_the_held_prefix(self):
         e = self.engine(3)

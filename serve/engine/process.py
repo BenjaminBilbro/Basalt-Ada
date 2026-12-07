@@ -1800,12 +1800,18 @@ class ProcessEngine:
         self.slot_owner[slot] = session
 
     def slot_view(self) -> list[dict]:
-        """Per batch slot: the thread whose request runs in it (None when idle) and the tokens it holds for the
-        next turn."""
+        """Per batch slot: the thread whose request runs in it (None when idle), the tokens it holds for the
+        next turn, and the session the slot is bound to (the pi addition below)."""
         if not self.batch:
             return []
         with self.slot_cv:
-            return [{"owner": self.slot_thread[b] if self.slot_busy[b] else None, "held": self.slot_held[b]}
+            return [{"owner": self.slot_thread[b] if self.slot_busy[b] else None, "held": self.slot_held[b],
+                     # pi addition (2026-12-07, for pi's subagent_parallel scheduler — NOT upstream Basalt):
+                     # the session id this slot's conversation belongs to, per claim_slot's binding. It survives
+                     # the slot going idle, so a client reading /slots can tell its own conversations, retired
+                     # children's slots (free to reuse), and foreign holders' — and schedule spawns without
+                     # ever relying on the engine's steal-and-evict branch. Plan: ~/.pi/agent/plans/subagent-parallel.md.
+                     "session": self.slot_owner.get(b)}
                     for b in range(self.batch)]
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None, session=None, stop_soon=None):
