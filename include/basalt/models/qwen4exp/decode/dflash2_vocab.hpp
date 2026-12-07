@@ -136,6 +136,20 @@ public:
     void released() { busy_ = false; }
     bool busy() const { return busy_; }
 
+    /// Copy the full context ring into `stage` (used on multi-slot switch) and mark it busy.
+    void stage_all(int32_t* stage) {
+        std::copy(ring_.begin(), ring_.end(), stage);
+        busy_ = true;
+    }
+    void mark_all_synced() { sent_ = at_; }
+    void copy_from(const Dflash2CtxRows& src) {
+        scored_ = src.scored_;
+        ring_ = src.ring_;
+        at_ = src.at_;
+        sent_ = 0;
+        busy_ = false;
+    }
+
     int32_t row(int64_t i) const { return ring_[(size_t) i]; }
     int scored(int32_t t) const { return scored_[(size_t) t]; }
     int64_t noted() const { return at_; }

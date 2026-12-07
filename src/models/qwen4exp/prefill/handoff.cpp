@@ -47,7 +47,9 @@ int Prefill::Run::Chunk::finish() {
         owner.hand_buf_ ^= 1;
         return 0;   // the last stage reports the chunk (on_chunk)
     }
-    if (owner.next_ == nullptr && owner.dflash2_ != nullptr) {
+    // When on_chunk is set (serve mode), the host callback commits DFlash2 KV on the main thread between batch windows
+    // so overlapped prompt reads never race with active batch slots' DFlash2 commits/drafts.
+    if (owner.next_ == nullptr && owner.dflash2_ != nullptr && !owner.on_chunk) {
         if (!owner.dflash2_->commit_prefill(p0, T, run.pos0 + run.n, m.cs, err)) return -1;
     }
     if (owner.on_chunk || owner.on_stage_chunk) {

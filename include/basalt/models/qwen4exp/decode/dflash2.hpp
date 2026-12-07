@@ -30,15 +30,23 @@ public:
 
     static bool present(const ModelFile& mf);
     static bool plan_bytes(const ModelFile& mf, const ModelGeometry& g, int max_verify_S,
-                           uint64_t& out_bytes, std::string& err);
+                           uint64_t& out_bytes, std::string& err, int n_slots = 1);
 
     bool load(const ModelFile& mf, const ModelGeometry& g, const NativeHead* head,
-              int max_verify_S, LoadPlan& reads, std::string& err);
+              int max_verify_S, LoadPlan& reads, std::string& err, int n_slots = 1);
     bool finish(std::string& err);
 
+    /// Number of KV ring slots (`1` for solo, `batch + 1` for batched where `main_slot()` is the prompt/solo ring).
+    int n_slots() const { return n_slots_; }
+    int main_slot() const { return main_slot_; }
+    int pending_commit_slot() const { return commit_pending_ ? commit_slot_ : -1; }
+    int64_t last_prefill_end() const { return last_prefill_end_; }
+
     /// Note prompt tokens into the DFlash2 listed-head context ring (no-op in Whole mode).
-    void note_prompt(const int32_t* ids, int64_t n);
-    void note_prompt(const int64_t* ids, int64_t n);
+    void note_prompt_slot(int slot, const int32_t* ids, int64_t n);
+    void note_prompt_slot(int slot, const int64_t* ids, int64_t n);
+    void note_prompt(const int32_t* ids, int64_t n) { note_prompt_slot(main_slot_, ids, n); }
+    void note_prompt(const int64_t* ids, int64_t n) { note_prompt_slot(main_slot_, ids, n); }
 
     bool loaded() const { return loaded_; }
     int block_size() const { return block_size_; }
@@ -52,8 +60,17 @@ public:
     /// Device pointer [max_verify_S][hidden_size] written by Verifier on tapped layers.
     float* verify_tap_ptr(int slot);
 
-    /// Commit `n_accepted` tapped rows from verify_tap_ptr(0..4) into DFlash2 KV at [pos0, pos0 + n_accepted).
-    bool commit_verify(int n_accepted, int64_t pos0, cudaStream_t stream, std::string& err);
+    /// Commit `n_accepted` tapped rows starting at `row0` from verify_tap_ptr(0..4) into `slot`'s DFlash2 KV at [pos0, pos0 + n_accepted).
+    bool commit_verify_slot(int slot, int row0, int n_accepted, int64_t pos0, cudaStream_t stream, std::string& err);
+    bool commit_verify(int n_accepted, int64_t pos0, cudaStream_t stream, std::string& err) {
+        return commit_verify_slot(main_slot_, 0, n_accepted, pos0, stream, err);
+    }
+
+    /// Ensure any asynchronous commit_verify_slot work on commit_stream_ has completed before `stream` proceeds.
+    bool join_commit(cudaStream_t stream, std::string& err);
+
+    /// Copy slot `src`'s DFlash2 KV ring & context vocabulary rows to slot `dst`, truncated/valid up to `upto`.
+    bool copy_slot(int src, int dst, int64_t upto, cudaStream_t stream, std::string& err);
 
     /// Tap BF16 mixed residuals during batched prefill, keeping only [max(0, prompt_end - sliding_window), prompt_end).
     bool prefill_tap_bf16(int slot, const uint16_t* mixed_bf, int64_t T, int64_t p0, int64_t prompt_end,
@@ -62,19 +79,31 @@ public:
     bool prefill_tap_hc_mean(int slot, const float* R, int hc, int64_t T, int64_t p0, int64_t prompt_end,
                              cudaStream_t stream, std::string& err);
 
-    /// Commit the overlapping tail of prefill chunk [p0, p0 + T) into DFlash2 KV.
+    /// Commit the overlapping tail of prefill chunk [p0, p0 + T) into DFlash2 main_slot KV.
     bool commit_prefill(int64_t p0, int64_t T, int64_t prompt_end, cudaStream_t stream, std::string& err);
 
-    /// Run 5-layer causal block-diffusion drafting from `anchor` at `pos`, writing up to `max_drafts` tokens + confidences.
+    /// Run 5-layer causal block-diffusion drafting on `slot` from `anchor` at `pos`, writing up to `max_drafts` tokens + confidences.
+    bool draft_slot(int slot, int32_t anchor, int64_t pos, int max_drafts, int32_t* out_ids, float* out_probs,
+                    cudaStream_t stream, std::string& err, float temp = 0.0f, uint64_t seed = 0);
     bool draft(int32_t anchor, int64_t pos, int max_drafts, int32_t* out_ids, float* out_probs,
-               cudaStream_t stream, std::string& err, float temp = 0.0f, uint64_t seed = 0);
+               cudaStream_t stream, std::string& err, float temp = 0.0f, uint64_t seed = 0) {
+        return draft_slot(main_slot_, anchor, pos, max_drafts, out_ids, out_probs, stream, err, temp, seed);
+    }
 
     /// Split draft into async GPU launch + wait so caller can overlap host emit/commit/adapt with GPU drafting.
+    bool draft_launch_slot(int slot, int32_t anchor, int64_t pos, int max_drafts, cudaStream_t stream, std::string& err,
+                           float temp = 0.0f, uint64_t seed = 0);
     bool draft_launch(int32_t anchor, int64_t pos, int max_drafts, cudaStream_t stream, std::string& err,
-                      float temp = 0.0f, uint64_t seed = 0);
+                      float temp = 0.0f, uint64_t seed = 0) {
+        return draft_launch_slot(main_slot_, anchor, pos, max_drafts, stream, err, temp, seed);
+    }
     bool draft_wait(int max_drafts, int32_t* out_ids, float* out_probs, cudaStream_t stream, std::string& err);
 
-    void reset(int64_t resume_pos = 0);
+    /// Rewind/preserve `slot`'s KV ring for resuming at `resume_pos` (if `resume_pos` is outside valid ring bounds, marks ring empty at `resume_pos`).
+    void reset_slot(int slot, int64_t resume_pos = 0);
+    /// Mark `slot`'s KV ring empty at `pos` (e.g. after restoring a snapshot that did not store DFlash2 KV).
+    void invalidate_slot(int slot, int64_t pos);
+    void reset(int64_t resume_pos = 0) { reset_slot(main_slot_, resume_pos); }
 
     uint64_t vram_bytes() const { return vram_bytes_; }
     uint64_t host_pinned_bytes() const { return host_bytes_; }
@@ -98,11 +127,20 @@ private:
         float* ffn_conv_base = nullptr;
     };
 
+    struct SlotState {
+        std::vector<uint16_t*> dk;
+        std::vector<uint16_t*> dv;
+        int64_t kv_pos = 0;
+        int64_t kv_start = 0;
+        Dflash2CtxRows ctx_rows;
+        int32_t* ctx_stage = nullptr;
+        cudaEvent_t ctx_ev = nullptr;
+    };
+
     void release();
     void* dev_alloc(size_t bytes, std::string& err);
-    bool commit_kv_from_acc(int n, int64_t pos0, cudaStream_t stream, std::string& err);
+    bool commit_kv_from_acc(int slot, int n, int64_t pos0, cudaStream_t stream, std::string& err);
     bool flush_commit_tail(int upto, cudaStream_t cstream, bool record_ev, std::string& err);
-    bool join_commit(cudaStream_t stream, std::string& err);
     void draft_pre_attn(int l, cudaStream_t stream);
     void draft_post_attn(int l, cudaStream_t stream);
     void draft_head(int n_draft, cudaStream_t stream, bool& head_ok);
@@ -155,10 +193,12 @@ private:
     };
     std::vector<PendingQ8> pending_q8_;
 
-    std::vector<uint16_t*> dk_;
-    std::vector<uint16_t*> dv_;
+    int n_slots_ = 1;
+    int main_slot_ = 0;
+    std::vector<SlotState> slots_;
     std::vector<float*> verify_tap_;
     std::vector<uint16_t*> prefill_tap_;
+    int64_t last_prefill_end_ = 0;
 
     void* d_act_ = nullptr;
     float* d_acc_ = nullptr;
@@ -202,6 +242,7 @@ private:
     int32_t* h_c_pos_ = nullptr;
     basalt::kernels::wgemm::Workspace c_wg_ws_;
     bool commit_pending_ = false;
+    int commit_slot_ = -1;
     int commit_n_ = 0;
     int64_t commit_pos0_ = 0;
     int commit_next_l_ = 0;
@@ -217,22 +258,17 @@ private:
     int32_t* h_out_ids_ = nullptr;
     float* h_out_probs_ = nullptr;
 
-    // Listed draft-vocabulary head (#1423): base list + 1,024-entry dynamic context ring.
+    // Listed draft-vocabulary head (#1423): base list + 1,024-entry dynamic context ring per slot.
     Dflash2Head head_mode_ = Dflash2Head::Whole;
     int n_base_ = 0;
     int n_scored_ = 0;
     int32_t* d_row_ids_ = nullptr;
-    int32_t* ctx_stage_ = nullptr;
-    cudaEvent_t ctx_ev_ = nullptr;
-    Dflash2CtxRows ctx_rows_;
+    int last_ctx_slot_ = -1;
 
     basalt::kernels::wgemm::Workspace wg_ws_;
     std::vector<void*> owned_dev_;
     uint64_t vram_bytes_ = 0;
     uint64_t host_bytes_ = 0;
-
-    int64_t kv_pos_ = 0;
-    int64_t kv_start_ = 0;
 };
 
 }  // namespace basalt::core

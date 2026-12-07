@@ -96,6 +96,7 @@ void QfnDflash2::release() {
     graphs_on_ = true;
     draft_rounds_ = 0;
     commit_pending_ = false;
+    commit_slot_ = -1;
     commit_n_ = 0;
     commit_pos0_ = 0;
     commit_next_l_ = 0;
@@ -109,8 +110,15 @@ void QfnDflash2::release() {
     d_c_pos_ = nullptr;
     c_wg_ws_ = basalt::kernels::wgemm::Workspace{};
     if (h_c_pos_) { cudaFreeHost(h_c_pos_); h_c_pos_ = nullptr; }
-    if (ctx_ev_) { cudaEventDestroy(ctx_ev_); ctx_ev_ = nullptr; }
-    if (ctx_stage_) { cudaFreeHost(ctx_stage_); ctx_stage_ = nullptr; }
+    for (SlotState& st : slots_) {
+        if (st.ctx_ev) { cudaEventDestroy(st.ctx_ev); st.ctx_ev = nullptr; }
+        if (st.ctx_stage) { cudaFreeHost(st.ctx_stage); st.ctx_stage = nullptr; }
+    }
+    slots_.clear();
+    n_slots_ = 1;
+    main_slot_ = 0;
+    last_ctx_slot_ = -1;
+    last_prefill_end_ = 0;
     if (h_tok_) { cudaFreeHost(h_tok_); h_tok_ = nullptr; }
     if (h_pos_) { cudaFreeHost(h_pos_); h_pos_ = nullptr; }
     if (h_out_ids_) { cudaFreeHost(h_out_ids_); h_out_ids_ = nullptr; }
@@ -145,7 +153,7 @@ bool QfnDflash2::present(const ModelFile& mf) {
 }
 
 bool QfnDflash2::plan_bytes(const ModelFile& mf, const ModelGeometry& g, int max_verify_S,
-                            uint64_t& out_bytes, std::string& err) {
+                            uint64_t& out_bytes, std::string& err, int n_slots) {
     out_bytes = 0;
     const Json* df = mf.meta().get("dflash2");
     if (!df || !df->is_object()) {
@@ -183,8 +191,8 @@ bool QfnDflash2::plan_bytes(const ModelFile& mf, const ModelGeometry& g, int max
     // Norms + conv bases + selector.hidden (pred/succ live in mapped pinned host RAM)
     b += (uint64_t) (2 + n_layers * 10) * (uint64_t) H * sizeof(float);
     b += (uint64_t) sel_rank * (uint64_t) H * sizeof(uint16_t);
-    // Fixed FP16 sliding-window KV ring + taps + scratch/workspace margin
-    b += (uint64_t) n_layers * 2 * (uint64_t) ring_cap * (uint64_t) kv * sizeof(uint16_t);
+    // Fixed FP16 sliding-window KV ring per slot + taps + scratch/workspace margin
+    b += (uint64_t) std::max(1, n_slots) * (uint64_t) n_layers * 2 * (uint64_t) ring_cap * (uint64_t) kv * sizeof(uint16_t);
     b += (uint64_t) n_targets * ((uint64_t) std::max(8, max_verify_S) * (uint64_t) H * sizeof(float) +
                                  (uint64_t) sw * (uint64_t) H * sizeof(uint16_t));
     b += (uint64_t) (B - 1) * 262144ull * sizeof(float);  // upper bound (listed mode uses ~1.2 MiB)
@@ -195,14 +203,16 @@ bool QfnDflash2::plan_bytes(const ModelFile& mf, const ModelGeometry& g, int max
     return true;
 }
 
-void QfnDflash2::note_prompt(const int32_t* ids, int64_t n) {
+void QfnDflash2::note_prompt_slot(int slot, const int32_t* ids, int64_t n) {
     if (!loaded_ || head_mode_ != Dflash2Head::Listed || !ids || n <= 0) return;
-    ctx_rows_.note_prompt(ids, n);
+    if (slot < 0 || slot >= n_slots_) return;
+    slots_[(size_t) slot].ctx_rows.note_prompt(ids, n);
 }
 
-void QfnDflash2::note_prompt(const int64_t* ids, int64_t n) {
+void QfnDflash2::note_prompt_slot(int slot, const int64_t* ids, int64_t n) {
     if (!loaded_ || head_mode_ != Dflash2Head::Listed || !ids || n <= 0) return;
-    ctx_rows_.note_prompt(ids, n);
+    if (slot < 0 || slot >= n_slots_) return;
+    slots_[(size_t) slot].ctx_rows.note_prompt(ids, n);
 }
 
 int QfnDflash2::tap_slot(int layer) const {
@@ -217,21 +227,105 @@ float* QfnDflash2::verify_tap_ptr(int slot) {
     return verify_tap_[(size_t) slot];
 }
 
-void QfnDflash2::reset(int64_t resume_pos) {
+void QfnDflash2::reset_slot(int slot, int64_t resume_pos) {
+    if (slot < 0 || slot >= (int) slots_.size()) return;
     if (commit_pending_ && commit_stream_) {
+        std::string ignored;
+        (void) flush_commit_tail(n_layers_, commit_stream_, false, ignored);
         cudaStreamSynchronize(commit_stream_);
         commit_pending_ = false;
+        commit_slot_ = -1;
         commit_next_l_ = 0;
     }
-    kv_pos_ = std::max<int64_t>(0, resume_pos);
-    kv_start_ = std::max<int64_t>(0, kv_pos_ - sliding_window_);
+    SlotState& st = slots_[(size_t) slot];
+    const int64_t r = std::max<int64_t>(0, resume_pos);
+    if (r == 0) {
+        st.kv_pos = 0;
+        st.kv_start = 0;
+    } else if (r > st.kv_pos || r < st.kv_start) {
+        // Ring does not cover [..., r) (e.g. evicted checkpoint or restored snapshot without DFlash2 KV)
+        st.kv_pos = r;
+        st.kv_start = r;
+    } else {
+        st.kv_pos = r;
+        st.kv_start = std::max(st.kv_start, r - sliding_window_);
+    }
+}
+
+void QfnDflash2::invalidate_slot(int slot, int64_t pos) {
+    if (slot < 0 || slot >= (int) slots_.size()) return;
+    if (commit_pending_ && commit_slot_ == slot && commit_stream_) {
+        std::string ignored;
+        (void) flush_commit_tail(n_layers_, commit_stream_, false, ignored);
+        cudaStreamSynchronize(commit_stream_);
+        commit_pending_ = false;
+        commit_slot_ = -1;
+        commit_next_l_ = 0;
+    }
+    SlotState& st = slots_[(size_t) slot];
+    const int64_t r = std::max<int64_t>(0, pos);
+    st.kv_pos = r;
+    st.kv_start = r;
+}
+
+bool QfnDflash2::copy_slot(int src, int dst, int64_t upto, cudaStream_t stream, std::string& err) {
+    if (!loaded_) return true;
+    if (src < 0 || src >= n_slots_ || dst < 0 || dst >= n_slots_) {
+        err = "dflash2 copy_slot: slot index out of range";
+        return false;
+    }
+    if (!join_commit(stream, err)) return false;
+    const int64_t r = std::max<int64_t>(0, upto);
+    SlotState& s = slots_[(size_t) src];
+    SlotState& d = slots_[(size_t) dst];
+    if (src == dst) {
+        if (r == 0) {
+            d.kv_pos = 0;
+            d.kv_start = 0;
+        } else if (r > d.kv_pos || r < d.kv_start) {
+            d.kv_pos = r;
+            d.kv_start = r;
+        } else {
+            d.kv_pos = r;
+            d.kv_start = std::max(d.kv_start, r - sliding_window_);
+        }
+        return true;
+    }
+    const int kv = n_kv_ * head_dim_;
+    const size_t kv_bytes = (size_t) ring_cap_ * (size_t) kv * sizeof(uint16_t);
+    if (r > 0 && r >= s.kv_start && r <= s.kv_pos) {
+        for (int l = 0; l < n_layers_; ++l) {
+            if (cudaMemcpyAsync(d.dk[(size_t) l], s.dk[(size_t) l], kv_bytes, cudaMemcpyDeviceToDevice, stream) != cudaSuccess ||
+                cudaMemcpyAsync(d.dv[(size_t) l], s.dv[(size_t) l], kv_bytes, cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
+                err = std::string("dflash2 copy_slot: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+        }
+        d.kv_pos = r;
+        d.kv_start = std::max(s.kv_start, r - sliding_window_);
+    } else {
+        d.kv_pos = r;
+        d.kv_start = r;
+    }
+    if (head_mode_ == Dflash2Head::Listed) {
+        if (d.ctx_rows.busy() && d.ctx_ev) cudaEventSynchronize(d.ctx_ev);
+        d.ctx_rows.copy_from(s.ctx_rows);
+        if (last_ctx_slot_ == dst) last_ctx_slot_ = -1;
+    }
+    if (cudaStreamSynchronize(stream) != cudaSuccess) {
+        err = std::string("dflash2 copy_slot sync: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    return true;
 }
 
 bool QfnDflash2::load(const ModelFile& mf, const ModelGeometry& g, const NativeHead* head,
-                      int max_verify_S, LoadPlan& reads, std::string& err) {
+                      int max_verify_S, LoadPlan& reads, std::string& err, int n_slots) {
     release();
     vram_bytes_ = 0;
     host_bytes_ = 0;
+    n_slots_ = std::max(1, n_slots);
+    main_slot_ = n_slots_ - 1;
 
     const Json* df = mf.meta().get("dflash2");
     if (!df || !df->is_object() || mf.find("dflash2/data") == nullptr) {
@@ -450,14 +544,18 @@ bool QfnDflash2::load(const ModelFile& mf, const ModelGeometry& g, const NativeH
     if (!alloc_mapped_cb("selector.pred", pred_host_, d_pred_)) return false;
     if (!alloc_mapped_cb("selector.succ", succ_host_, d_succ_)) return false;
 
-    // Fixed sliding-window FP16 KV ring: [ring_cap][n_kv][head_dim] per layer.
+    // Fixed sliding-window FP16 KV ring per slot: [ring_cap][n_kv][head_dim] per layer.
     const size_t kv_bytes = (size_t) ring_cap_ * (size_t) kv * sizeof(uint16_t);
-    dk_.resize((size_t) n_layers_, nullptr);
-    dv_.resize((size_t) n_layers_, nullptr);
-    for (int l = 0; l < n_layers_; ++l) {
-        dk_[(size_t) l] = (uint16_t*) dev_alloc(kv_bytes, err);
-        dv_[(size_t) l] = (uint16_t*) dev_alloc(kv_bytes, err);
-        if (!dk_[(size_t) l] || !dv_[(size_t) l]) return false;
+    slots_.resize((size_t) n_slots_);
+    for (int s = 0; s < n_slots_; ++s) {
+        SlotState& st = slots_[(size_t) s];
+        st.dk.resize((size_t) n_layers_, nullptr);
+        st.dv.resize((size_t) n_layers_, nullptr);
+        for (int l = 0; l < n_layers_; ++l) {
+            st.dk[(size_t) l] = (uint16_t*) dev_alloc(kv_bytes, err);
+            st.dv[(size_t) l] = (uint16_t*) dev_alloc(kv_bytes, err);
+            if (!st.dk[(size_t) l] || !st.dv[(size_t) l]) return false;
+        }
     }
 
     // Tap buffers (verify F32 + prefill tail BF16).
@@ -514,21 +612,29 @@ bool QfnDflash2::load(const ModelFile& mf, const ModelGeometry& g, const NativeH
             head_mode_ = Dflash2Head::Listed;
             n_base_ = (int) base_ids.size();
             n_scored_ = n_base_ + (int) Dflash2CtxRows::kRows;
-            ctx_rows_.reset(n_vocab_, base_ids.data(), n_base_);
             d_row_ids_ = (int32_t*) dev_alloc((size_t) n_scored_ * sizeof(int32_t), err);
             if (!d_row_ids_) return false;
             std::vector<int32_t> init_ids((size_t) n_scored_, -1);
             std::copy(base_ids.begin(), base_ids.end(), init_ids.begin());
             if (cudaMemcpy(d_row_ids_, init_ids.data(), (size_t) n_scored_ * sizeof(int32_t),
-                           cudaMemcpyHostToDevice) != cudaSuccess ||
-                cudaHostAlloc((void**) &ctx_stage_, (size_t) Dflash2CtxRows::kRows * sizeof(int32_t),
-                              cudaHostAllocDefault) != cudaSuccess ||
-                cudaEventCreateWithFlags(&ctx_ev_, cudaEventDisableTiming) != cudaSuccess) {
-                err = "dflash2: failed to initialize listed draft-vocab buffers";
+                           cudaMemcpyHostToDevice) != cudaSuccess) {
+                err = "dflash2: failed to initialize listed draft-vocab device ids";
                 return false;
             }
-            basalt::log::info("basalt dflash2", "draft head: listed (%d base + %lld ctx = %d of %d rows, %s)",
+            for (int s = 0; s < n_slots_; ++s) {
+                SlotState& st = slots_[(size_t) s];
+                st.ctx_rows.reset(n_vocab_, base_ids.data(), n_base_);
+                if (cudaHostAlloc((void**) &st.ctx_stage, (size_t) Dflash2CtxRows::kRows * sizeof(int32_t),
+                                  cudaHostAllocDefault) != cudaSuccess ||
+                    cudaEventCreateWithFlags(&st.ctx_ev, cudaEventDisableTiming) != cudaSuccess) {
+                    err = "dflash2: failed to initialize per-slot listed draft-vocab buffers";
+                    return false;
+                }
+            }
+            last_ctx_slot_ = main_slot_;
+            basalt::log::info("basalt dflash2", "draft head: listed (%d base + %lld ctx = %d of %d rows, %d slot%s, %s)",
                               n_base_, (long long) Dflash2CtxRows::kRows, n_scored_, n_vocab_,
+                              n_slots_, n_slots_ == 1 ? "" : "s",
                               mf.find("mtp/draft_vocab") != nullptr ? "pack mtp/draft_vocab" : "default BPE+special");
         }
     }
@@ -559,7 +665,7 @@ bool QfnDflash2::load(const ModelFile& mf, const ModelGeometry& g, const NativeH
         cudaHostAlloc((void**) &h_pos_, (size_t) block_size_ * 3 * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess ||
         cudaHostAlloc((void**) &h_out_ids_, (size_t) (block_size_ - 1) * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess ||
         cudaHostAlloc((void**) &h_out_probs_, (size_t) (block_size_ - 1) * sizeof(float), cudaHostAllocDefault) != cudaSuccess ||
-        cudaHostAlloc((void**) &h_c_pos_, (size_t) max_c * 3 * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
+        cudaHostAlloc((void**) &h_c_pos_, (size_t) n_slots_ * (size_t) max_c * 3 * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
         err = "dflash2: cudaHostAlloc staging failed";
         return false;
     }
@@ -627,7 +733,7 @@ bool QfnDflash2::load(const ModelFile& mf, const ModelGeometry& g, const NativeH
     rope_.rot = head_dim_;
     rope_.theta = rope_theta_;
 
-    reset(0);
+    for (int s = 0; s < n_slots_; ++s) reset_slot(s, 0);
     return true;
 }
 
@@ -669,9 +775,9 @@ bool QfnDflash2::finish(std::string& err) {
         return false;
     }
     loaded_ = true;
-    basalt::log::info("basalt", "dflash2: %d layers, %s weights, block=%d, window=%d, causal=%d, taps=[%d,%d,%d,%d,%d], "
+    basalt::log::info("basalt", "dflash2: %d layers, %s weights, block=%d, window=%d, causal=%d, slots=%d, taps=[%d,%d,%d,%d,%d], "
                       "%.1f MiB VRAM + %.1f MiB mapped host codebooks",
-                      n_layers_, q4_mode_ ? "Q4_0" : "Q8_0", block_size_, sliding_window_, is_causal_ ? 1 : 0,
+                      n_layers_, q4_mode_ ? "Q4_0" : "Q8_0", block_size_, sliding_window_, is_causal_ ? 1 : 0, n_slots_,
                       tap_layers_.size() > 0 ? tap_layers_[0] : -1,
                       tap_layers_.size() > 1 ? tap_layers_[1] : -1,
                       tap_layers_.size() > 2 ? tap_layers_[2] : -1,
@@ -681,10 +787,12 @@ bool QfnDflash2::finish(std::string& err) {
     return true;
 }
 
-bool QfnDflash2::commit_kv_from_acc(int n, int64_t pos0, cudaStream_t stream, std::string& err) {
+bool QfnDflash2::commit_kv_from_acc(int slot, int n, int64_t pos0, cudaStream_t stream, std::string& err) {
     namespace wg = basalt::kernels::wgemm;
-    build_pos3_ptr(h_c_pos_, n, pos0);
-    cudaMemcpyAsync(d_c_pos_, h_c_pos_, (size_t) n * 3 * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+    SlotState& st = slots_[(size_t) slot];
+    int32_t* hpos = h_c_pos_ + (size_t) slot * (size_t) wg::kRows * 3;
+    build_pos3_ptr(hpos, n, pos0);
+    cudaMemcpyAsync(d_c_pos_, hpos, (size_t) n * 3 * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
 
     wg::norm_pack(d_acc_, hidden_norm_, eps_, hidden_size_, n, d_c_act_, d_c_xn_, stream);
     const int kv = n_kv_ * head_dim_;
@@ -698,11 +806,11 @@ bool QfnDflash2::commit_kv_from_acc(int n, int64_t pos0, cudaStream_t stream, st
         c.m[1] = {L.attn_v, kv, nullptr, d_c_v_, kv};
         wg::gemm(c, d_c_act_, n, c_wg_ws_, stream);
         basalt::kernels::attn_qk_prepare(nullptr, d_c_k_, d_c_v_, nullptr, L.k_norm, eps_, rope_, d_c_pos_, n, 0, n_kv_,
-                                         nullptr, dk_[(size_t) l], dv_[(size_t) l], pos0, stream, head_dim_, false,
+                                         nullptr, st.dk[(size_t) l], st.dv[(size_t) l], pos0, stream, head_dim_, false,
                                          ring_cap_);
     }
-    kv_pos_ = pos0 + n;
-    kv_start_ = std::max(kv_start_, kv_pos_ - sliding_window_);
+    st.kv_pos = pos0 + n;
+    st.kv_start = std::max(st.kv_start, st.kv_pos - sliding_window_);
     const cudaError_t e = cudaPeekAtLastError();
     if (e != cudaSuccess) {
         err = std::string("dflash2 commit_kv: ") + cudaGetErrorString(e);
@@ -713,6 +821,8 @@ bool QfnDflash2::commit_kv_from_acc(int n, int64_t pos0, cudaStream_t stream, st
 
 bool QfnDflash2::flush_commit_tail(int upto, cudaStream_t cstream, bool record_ev, std::string& err) {
     namespace wg = basalt::kernels::wgemm;
+    if (commit_slot_ < 0 || commit_slot_ >= n_slots_) return true;
+    SlotState& st = slots_[(size_t) commit_slot_];
     const int n = commit_n_;
     const int64_t pos0 = commit_pos0_;
     const int kv = n_kv_ * head_dim_;
@@ -730,7 +840,7 @@ bool QfnDflash2::flush_commit_tail(int upto, cudaStream_t cstream, bool record_e
         c.m[1] = {L.attn_v, kv, nullptr, d_c_v_, kv};
         wg::gemm(c, d_c_act_, n, c_wg_ws_, cstream);
         basalt::kernels::attn_qk_prepare(nullptr, d_c_k_, d_c_v_, nullptr, L.k_norm, eps_, rope_, d_c_pos_, n, 0, n_kv_,
-                                         nullptr, dk_[(size_t) l], dv_[(size_t) l], pos0, cstream, head_dim_, false,
+                                         nullptr, st.dk[(size_t) l], st.dv[(size_t) l], pos0, cstream, head_dim_, false,
                                          ring_cap_);
         if (record_ev && cudaEventRecord(commit_ev_[(size_t) l], cstream) != cudaSuccess) {
             err = "dflash2: failed to record commit layer event";
@@ -757,17 +867,33 @@ bool QfnDflash2::join_commit(cudaStream_t stream, std::string& err) {
         return false;
     }
     commit_pending_ = false;
+    commit_slot_ = -1;
     commit_next_l_ = 0;
     return true;
 }
 
-bool QfnDflash2::commit_verify(int n_accepted, int64_t pos0, cudaStream_t stream, std::string& err) {
+bool QfnDflash2::commit_verify_slot(int slot, int row0, int n_accepted, int64_t pos0, cudaStream_t stream, std::string& err) {
     if (!loaded_ || n_accepted <= 0) return true;
-    if (n_accepted > max_verify_S_) {
-        err = "dflash2 commit_verify: n_accepted exceeds max_verify_S";
+    if (slot < 0 || slot >= n_slots_) {
+        err = "dflash2 commit_verify_slot: slot out of range";
         return false;
     }
-    if (!join_commit(stream, err)) return false;
+    if (row0 < 0 || row0 + n_accepted > max_verify_S_) {
+        err = "dflash2 commit_verify_slot: [row0, row0 + n_accepted) exceeds max_verify_S";
+        return false;
+    }
+    if (commit_pending_) {
+        if (commit_next_l_ < n_layers_) {
+            if (!flush_commit_tail(n_layers_, commit_stream_, false, err)) return false;
+        }
+        if (commit_slot_ == slot && cudaStreamSynchronize(commit_stream_) != cudaSuccess) {
+            err = "dflash2: failed to sync commit_stream for same-slot commit";
+            return false;
+        }
+        commit_pending_ = false;
+        commit_slot_ = -1;
+        commit_next_l_ = 0;
+    }
     if (cudaEventRecord(commit_start_ev_, stream) != cudaSuccess ||
         cudaStreamWaitEvent(commit_stream_, commit_start_ev_, 0) != cudaSuccess) {
         err = "dflash2: failed to fork commit_verify";
@@ -775,11 +901,13 @@ bool QfnDflash2::commit_verify(int n_accepted, int64_t pos0, cudaStream_t stream
     }
 
     namespace wg = basalt::kernels::wgemm;
-    build_pos3_ptr(h_c_pos_, n_accepted, pos0);
-    cudaMemcpyAsync(d_c_pos_, h_c_pos_, (size_t) n_accepted * 3 * sizeof(int32_t), cudaMemcpyHostToDevice, commit_stream_);
+    int32_t* hpos = h_c_pos_ + (size_t) slot * (size_t) wg::kRows * 3;
+    build_pos3_ptr(hpos, n_accepted, pos0);
+    cudaMemcpyAsync(d_c_pos_, hpos, (size_t) n_accepted * 3 * sizeof(int32_t), cudaMemcpyHostToDevice, commit_stream_);
     const int n_targets = (int) fc_.size();
     for (int j = 0; j < n_targets; ++j) {
-        wg::pack(verify_tap_[(size_t) j], hidden_size_, hidden_size_, n_accepted, d_c_act_, commit_stream_);
+        const float* src = verify_tap_[(size_t) j] + (size_t) row0 * (size_t) hidden_size_;
+        wg::pack(src, hidden_size_, hidden_size_, n_accepted, d_c_act_, commit_stream_);
         wg::Call c;
         c.fmt = wfmt_;
         c.K = hidden_size_;
@@ -788,12 +916,14 @@ bool QfnDflash2::commit_verify(int n_accepted, int64_t pos0, cudaStream_t stream
         c.m[0] = {fc_[(size_t) j], hidden_size_, nullptr, d_acc_, hidden_size_};
         wg::gemm(c, d_c_act_, n_accepted, c_wg_ws_, commit_stream_);
     }
+    commit_slot_ = slot;
     commit_n_ = n_accepted;
     commit_pos0_ = pos0;
     commit_next_l_ = 0;
     commit_pending_ = true;
-    kv_pos_ = pos0 + n_accepted;
-    kv_start_ = std::max(kv_start_, kv_pos_ - sliding_window_);
+    SlotState& st = slots_[(size_t) slot];
+    st.kv_pos = pos0 + n_accepted;
+    st.kv_start = std::max(st.kv_start, st.kv_pos - sliding_window_);
     const cudaError_t e = cudaPeekAtLastError();
     if (e != cudaSuccess) {
         err = std::string("dflash2 commit_verify: ") + cudaGetErrorString(e);
@@ -805,6 +935,7 @@ bool QfnDflash2::commit_verify(int n_accepted, int64_t pos0, cudaStream_t stream
 bool QfnDflash2::prefill_tap_bf16(int slot, const uint16_t* mixed_bf, int64_t T, int64_t p0, int64_t prompt_end,
                                   cudaStream_t stream, std::string& err) {
     if (!loaded_ || slot < 0 || slot >= (int) prefill_tap_.size()) return true;
+    last_prefill_end_ = prompt_end;
     const int64_t keep_from = std::max<int64_t>(0, prompt_end - sliding_window_);
     const int64_t ov_a = std::max(p0, keep_from);
     const int64_t ov_b = std::min(p0 + T, prompt_end);
@@ -831,6 +962,7 @@ bool QfnDflash2::prefill_tap_bf16(int slot, const uint16_t* mixed_bf, int64_t T,
 bool QfnDflash2::prefill_tap_hc_mean(int slot, const float* R, int hc, int64_t T, int64_t p0, int64_t prompt_end,
                                      cudaStream_t stream, std::string& err) {
     if (!loaded_ || slot < 0 || slot >= (int) prefill_tap_.size()) return true;
+    last_prefill_end_ = prompt_end;
     const int64_t keep_from = std::max<int64_t>(0, prompt_end - sliding_window_);
     const int64_t ov_a = std::max(p0, keep_from);
     const int64_t ov_b = std::min(p0 + T, prompt_end);
@@ -877,7 +1009,7 @@ bool QfnDflash2::commit_prefill(int64_t p0, int64_t T, int64_t prompt_end, cudaS
             call.m[0] = {fc_[(size_t) j], hidden_size_, nullptr, d_acc_, hidden_size_};
             wg::gemm(call, d_act_, c, wg_ws_, stream);
         }
-        if (!commit_kv_from_acc(c, ov_a + off, stream, err)) return false;
+        if (!commit_kv_from_acc(main_slot_, c, ov_a + off, stream, err)) return false;
     }
     return true;
 }
@@ -1056,10 +1188,14 @@ void QfnDflash2::run_draft_part(int k, const NativeEmbed* emb, int n_draft, cuda
     draft_part(k, emb, n_draft, stream, head_ok);
 }
 
-bool QfnDflash2::draft_launch(int32_t anchor, int64_t pos, int max_drafts, cudaStream_t stream, std::string& err,
-                              float temp, uint64_t seed) {
+bool QfnDflash2::draft_launch_slot(int slot, int32_t anchor, int64_t pos, int max_drafts, cudaStream_t stream,
+                                   std::string& err, float temp, uint64_t seed) {
     if (!loaded_) {
         err = "dflash2: not loaded";
+        return false;
+    }
+    if (slot < 0 || slot >= n_slots_) {
+        err = "dflash2: slot index out of range";
         return false;
     }
     const NativeEmbed* emb = native_embed();
@@ -1068,6 +1204,7 @@ bool QfnDflash2::draft_launch(int32_t anchor, int64_t pos, int max_drafts, cudaS
         return false;
     }
 
+    SlotState& st = slots_[(size_t) slot];
     const int B = block_size_;  // 8
     const int D1 = B - 1;
     const int H = hidden_size_;
@@ -1091,9 +1228,9 @@ bool QfnDflash2::draft_launch(int32_t anchor, int64_t pos, int max_drafts, cudaS
     cudaMemcpyAsync(d_pos_, h_pos_, (size_t) B * 3 * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
     cudaMemcpyAsync(d_x_ + H, d_mask_x_, (size_t) D1 * (size_t) H * sizeof(float), cudaMemcpyDeviceToDevice, stream);
 
-    // Overlap commit_verify's K/V ring writes layer-by-layer unless the ring cells overlap (#1490).
-    bool forked = commit_pending_;
-    if (forked && !cells_apart(commit_pos0_, commit_n_, pos, B, ring_cap_)) {
+    // Overlap commit_verify's K/V ring writes layer-by-layer when committing into this same slot and ring cells are disjoint (#1490).
+    bool forked = commit_pending_ && commit_slot_ == slot;
+    if (commit_pending_ && (!forked || !cells_apart(commit_pos0_, commit_n_, pos, B, ring_cap_))) {
         if (!join_commit(stream, err)) return false;
         forked = false;
     }
@@ -1107,7 +1244,7 @@ bool QfnDflash2::draft_launch(int32_t anchor, int64_t pos, int max_drafts, cudaS
         run_draft_part(l, emb, D1, stream, head_ok);
         const LayerWeights& L = layers_[(size_t) l];
         basalt::kernels::attn_qk_prepare(d_q_, d_k_, d_v_, L.q_norm, L.k_norm, eps_, rope_, d_pos_, B,
-                                         n_head_, n_kv_, d_qo_, dk_[(size_t) l], dv_[(size_t) l], pos, stream,
+                                         n_head_, n_kv_, d_qo_, st.dk[(size_t) l], st.dv[(size_t) l], pos, stream,
                                          head_dim_, false, ring_cap_);
         if (forked) {
             if (!flush_commit_tail(l + 1, commit_stream_, true, err) ||
@@ -1118,16 +1255,17 @@ bool QfnDflash2::draft_launch(int32_t anchor, int64_t pos, int max_drafts, cudaS
         }
         int64_t win = sliding_window_;
         bool block_win = false;
-        if (kv_start_ > 0 && pos - kv_start_ < (int64_t) sliding_window_ - 1) {
-            win = std::max<int64_t>(1, pos - kv_start_ + 1);
+        if (st.kv_start > 0 && pos - st.kv_start < (int64_t) sliding_window_ - 1) {
+            win = std::max<int64_t>(1, pos - st.kv_start + 1);
             block_win = true;
         }
-        basalt::kernels::gqa_window_attn(d_qo_, dk_[(size_t) l], dv_[(size_t) l], n_head_, n_kv_, head_dim_,
+        basalt::kernels::gqa_window_attn(d_qo_, st.dk[(size_t) l], st.dv[(size_t) l], n_head_, n_kv_, head_dim_,
                                          pos, B, pos + B, win, ring_cap_, d_attn_scratch_, ring_cap_,
                                          d_ao_, stream, block_win, {}, is_causal_);
     }
     if (forked) {
         commit_pending_ = false;
+        commit_slot_ = -1;
         commit_next_l_ = 0;
     }
 
@@ -1135,20 +1273,37 @@ bool QfnDflash2::draft_launch(int32_t anchor, int64_t pos, int max_drafts, cudaS
     if (n_draft <= 0) return true;
 
     if (head_mode_ == Dflash2Head::Listed) {
-        if (ctx_rows_.busy() && cudaEventQuery(ctx_ev_) == cudaSuccess) ctx_rows_.released();
-        ctx_rows_.note(anchor);
-        const Dflash2CtxRows::Upload up = ctx_rows_.stage(ctx_stage_);
-        if (up.spans > 0) {
-            bool copy_ok = true;
-            for (int s = 0; s < up.spans; ++s) {
-                if (cudaMemcpyAsync(d_row_ids_ + n_base_ + up.first[s], ctx_stage_ + up.first[s],
-                                    (size_t) up.n[s] * sizeof(int32_t), cudaMemcpyHostToDevice, stream) != cudaSuccess) {
-                    copy_ok = false;
-                    break;
-                }
+        if (st.ctx_rows.busy() && cudaEventQuery(st.ctx_ev) == cudaSuccess) st.ctx_rows.released();
+        st.ctx_rows.note(anchor);
+        if (last_ctx_slot_ != slot) {
+            if (st.ctx_rows.busy()) {
+                cudaEventSynchronize(st.ctx_ev);
+                st.ctx_rows.released();
             }
-            if (copy_ok && cudaEventRecord(ctx_ev_, stream) == cudaSuccess) ctx_rows_.sent(up);
-            else ctx_rows_.released();
+            st.ctx_rows.stage_all(st.ctx_stage);
+            if (cudaMemcpyAsync(d_row_ids_ + n_base_, st.ctx_stage,
+                                (size_t) Dflash2CtxRows::kRows * sizeof(int32_t),
+                                cudaMemcpyHostToDevice, stream) == cudaSuccess &&
+                cudaEventRecord(st.ctx_ev, stream) == cudaSuccess) {
+                st.ctx_rows.mark_all_synced();
+                last_ctx_slot_ = slot;
+            } else {
+                st.ctx_rows.released();
+            }
+        } else {
+            const Dflash2CtxRows::Upload up = st.ctx_rows.stage(st.ctx_stage);
+            if (up.spans > 0) {
+                bool copy_ok = true;
+                for (int s = 0; s < up.spans; ++s) {
+                    if (cudaMemcpyAsync(d_row_ids_ + n_base_ + up.first[s], st.ctx_stage + up.first[s],
+                                        (size_t) up.n[s] * sizeof(int32_t), cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+                        copy_ok = false;
+                        break;
+                    }
+                }
+                if (copy_ok && cudaEventRecord(st.ctx_ev, stream) == cudaSuccess) st.ctx_rows.sent(up);
+                else st.ctx_rows.released();
+            }
         }
     }
 
@@ -1186,9 +1341,9 @@ bool QfnDflash2::draft_wait(int max_drafts, int32_t* out_ids, float* out_probs, 
     return true;
 }
 
-bool QfnDflash2::draft(int32_t anchor, int64_t pos, int max_drafts, int32_t* out_ids, float* out_probs,
-                       cudaStream_t stream, std::string& err, float temp, uint64_t seed) {
-    return draft_launch(anchor, pos, max_drafts, stream, err, temp, seed) &&
+bool QfnDflash2::draft_slot(int slot, int32_t anchor, int64_t pos, int max_drafts, int32_t* out_ids, float* out_probs,
+                            cudaStream_t stream, std::string& err, float temp, uint64_t seed) {
+    return draft_launch_slot(slot, anchor, pos, max_drafts, stream, err, temp, seed) &&
            draft_wait(max_drafts, out_ids, out_probs, stream, err);
 }
 

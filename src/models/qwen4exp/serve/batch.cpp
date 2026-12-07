@@ -208,6 +208,7 @@ bool QfnRuntime::slot_windows(QfnSlotSession* const* ss, const basalt::model::De
 
 // The last window's commit, when it ran beside the drafts, lands (once).
 bool QfnRuntime::commit_settle(std::string& e) {
+    if (dflash2_on && !dflash2.join_commit(main_stream, e)) return false;
     if (!commit_open) return true;
     commit_open = false;
     const Clock::time_point c0 = Clock::now();
@@ -223,10 +224,16 @@ int QfnRuntime::init_batch() {
     for (int b = 0; b < (int) bs.size(); ++b) slot_ss.push_back(std::make_unique<QfnSlotSession>(*this, b));
     kv_wait.assign(bs.size(), 0);
     commit_open = false;
-    // the real MTP drafts in the batch windows (a draft K/V per slot); the scripted test drive keeps its own
-    batch_spec = mtp_on && mtp.main_store() > 0 && o.batch > 0;
+    // the real drafter in the batch windows (a draft K/V per slot: MTP or DFlash2)
+    batch_spec = ((mtp_on && mtp.main_store() > 0) || dflash2_on) && o.batch > 0;
     S_all = S;
-    bpolicy.emplace(S, 0.03, false);   // the lookup-or-MTP choice, costs per row
+    if (dflash2_on) {
+        const double total_e = std::max(1.0, (double) g.n_layers * (double) g.n_expert);
+        const double off_card = std::clamp(1.0 - (double) xcache.slots() / total_e, 0.0, 1.0);
+        bpolicy.emplace(S, 0.03, true, off_card);
+    } else {
+        bpolicy.emplace(S, 0.03, false);   // the lookup-or-MTP choice, costs per row
+    }
     bt_draft = 0;
     bt_slotwin = 0;
     bt_dr_off = 0;

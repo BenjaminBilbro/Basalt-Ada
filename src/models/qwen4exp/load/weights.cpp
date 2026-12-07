@@ -43,7 +43,8 @@ int weights(Context& context) {
         basalt::core::NativeDense::plan_bytes(o.native_shards, true, 0, -1, dense_bytes, err) &&
         basalt::core::NativeHead::plan_bytes(o.native_shards, head_bytes, err) &&
         (o.dflash2
-             ? basalt::core::QfnDflash2::plan_bytes(*context.model_file, g, std::max({o.spec, o.batch, 2}), mtp_bytes, err)
+             ? basalt::core::QfnDflash2::plan_bytes(*context.model_file, g, std::max({o.spec, o.batch, 8}), mtp_bytes, err,
+                                                    o.batch > 0 ? o.batch + 1 : 1)
              : (o.mtp.empty() || o.spec < 2 ||
                 basalt::core::MtpDrafter::plan_bytes(basalt::core::MtpFiles::from(srcs), g, mtp_bytes, err)));
     if (planned) {

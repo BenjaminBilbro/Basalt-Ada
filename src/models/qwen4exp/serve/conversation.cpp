@@ -299,11 +299,11 @@ size_t QfnRuntime::spill_to_disk(bool at_exit, size_t limit) {
     const bool slot0_cached = slot0_is_solo && !bs.empty() && bs[0].cached;
     const bool solo_holds = live_ok && !live.empty() && !slot0_cached;
     if (solo_holds && !disk_has(live, live_imgs, checks, cvec_cached)) spill(ss, live, live_imgs, checks, cvec_cached);
-    if (solo_holds && !at_exit && batch_spec) return written;   // the main store holds its draft K/V
+    if (solo_holds && !at_exit && batch_spec && mtp_on) return written;   // the main store holds its draft K/V
     for (int b = 0; b < (int) bs.size() && written < limit; ++b) {
         BSlot& sl = bs[(size_t) b];
         if (!sl.cached || sl.active || sl.partial || disk_has(sl.ids, sl.imgs, sl.checks, sl.cvec)) continue;
-        if (batch_spec && !mtp.copy_store(b, mtp.main_store(), (int64_t) sl.ids.size(), se)) {
+        if (batch_spec && mtp_on && !mtp.copy_store(b, mtp.main_store(), (int64_t) sl.ids.size(), se)) {
             se.clear();
             continue;
         }
@@ -555,6 +555,13 @@ int QfnRuntime::init_conversations() {
         // batched through the prompt path when it can (one GPU: a layer split's drafter is on the last stage)
         const bool batched = mtp_on && !multi_gpu && sp.draft_kv(mtp, R_rows, nxt.data(), T, p0, e);
         if (!e.empty() || (mtp_on && !batched && !mtp.prefill(R_rows, nxt.data(), T, p0, e))) return false;
+        if (dflash2_on && !multi_gpu) {
+            if (!dflash2.commit_prefill(p0, T, dflash2.last_prefill_end(), main_stream, e)) return false;
+            if (ov_active && cudaStreamSynchronize(main_stream) != cudaSuccess) {
+                e = std::string("dflash2 commit_prefill sync: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+        }
         // progress for the server window: PP <position reached> <prompt tokens> <ms> <fresh tokens/s>
         const int64_t done = p0 + T;
         pp_reached = done;

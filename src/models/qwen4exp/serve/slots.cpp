@@ -58,7 +58,10 @@ bool QfnRuntime::copy_to_slot(int b, const std::vector<int32_t>& ids, std::strin
         }
         if (!sync_device("batch admission: device sync failed", e)) return false;
     }
-    if (batch_spec && !mtp.copy_store(mtp.main_store(), b, upto, e)) return false;   // the draft layer's K/V
+    if (batch_spec) {
+        if (dflash2_on && !dflash2.copy_slot(dflash2.main_slot(), b, upto, main_stream, e)) return false;
+        if (mtp_on && !mtp.copy_store(mtp.main_store(), b, upto, e)) return false;   // the draft layer's K/V
+    }
     return true;
 }
 
@@ -125,7 +128,10 @@ bool QfnRuntime::copy_from_slot(int b, const ConvCheckpoint* at, std::string& e)
         if (!sync_device("batch slot restore: device sync failed", e)) return false;
     }
     if (held) slot_held = SlotHeld{};
-    if (batch_spec && !mtp.copy_store(b, mtp.main_store(), upto, e)) return false;
+    if (batch_spec) {
+        if (dflash2_on && !dflash2.copy_slot(b, dflash2.main_slot(), upto, main_stream, e)) return false;
+        if (mtp_on && !mtp.copy_store(b, mtp.main_store(), upto, e)) return false;
+    }
     return true;
 }
 
@@ -135,8 +141,12 @@ void QfnRuntime::solo_draft_back(bool keep) {
     if (!solo_draft_in0) return;
     solo_draft_in0 = false;
     std::string e;
-    if (keep && live_ok && !live.empty() && !mtp.copy_store(0, mtp.main_store(), (int64_t) live.size(), e))
-        basalt::log::warn("basalt serve", "the solo conversation's draft K/V: %s", e.c_str());
+    if (keep && live_ok && !live.empty()) {
+        if (dflash2_on && !dflash2.copy_slot(0, dflash2.main_slot(), (int64_t) live.size(), main_stream, e))
+            basalt::log::warn("basalt serve", "the solo conversation's draft K/V: %s", e.c_str());
+        else if (mtp_on && !mtp.copy_store(0, mtp.main_store(), (int64_t) live.size(), e))
+            basalt::log::warn("basalt serve", "the solo conversation's draft K/V: %s", e.c_str());
+    }
 }
 
 }  // namespace basalt::models::qwen4exp::serve
