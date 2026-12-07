@@ -951,6 +951,18 @@ class ParallelService(unittest.TestCase):
         u = self.convo(b, "after C")                                    # B was the one evicted
         self.assertLess(u["prompt_tokens_details"]["cached_tokens"], 100, u)
 
+    def test_a_stale_binding_is_gone_before_the_next_prompt_picks_a_slot(self):
+        """The jam on the live request path (pi's subagent_parallel, 2026-12-07): a session holds a slot the engine
+        keeps nothing for. pick_slot would not use that binding, but every other conversation could not see the slot
+        either. The prune must run as part of admission, not only when a client asks."""
+        self.start(2, reuse=True, slot_cache=True, slot0_solo=True, solo_any=True, ready=200000)
+        self.engine.claim_slot(1, "s-parent")                    # as if its conversation were reclaimed off slot 1
+        self.assertEqual([r["session"] for r in self.get("/slots")], [None, "s-parent"])
+        big = [{"role": "user", "content": "conversation P " + "p" * 20000}, {"role": "assistant", "content": "ok, done."}]
+        self.convo(big, "first")
+        self.assertNotIn("s-parent", self.engine.slot_owner.values())   # unbound at the pick, not just in the view
+        self.assertIsNone(self.get("/slots")[1]["session"])             # visible to the next scheduler as placeable
+
     def test_slot_rows_are_the_engine_s_slots(self):
         # each idle row shows what its own engine slot holds for the next turn, not the last request it showed
         self.start(3, reuse=True, slot_cache=True, slot0_solo=True, ready=200000)
@@ -1245,6 +1257,30 @@ class SessionAffinity(PickSlot):
         self.hold(e, [[1, 2, 3, 4], [7, 8], [3, 4]])
         e.slot_used = [5.0, 0.0, 1.0]
         self.assertEqual(self.pick(e, [5, 6, 7], session="s1"), 2)   # nothing unowned: its own least recently used
+
+    def test_a_slot_the_engine_holds_nothing_for_is_nobody_s_anymore(self):
+        """The board jam (pi's subagent_parallel, 2026-12-07): the engine reclaimed a conversation and the slot kept
+        its binding. That binding was already useless to its owner — `mine` is consulted only when a held prefix
+        covers the prompt — so all it did was hide the slot from everyone else's unowned branch. With both slots
+        bound to one live session, every later child queued until its scheduler gave up, and no client could undo
+        it: /v1/slot_release clears the FIRST match, which is the live slot, and the next request re-binds there."""
+        e = self.engine(2)
+        self.hold(e, [[1, 2, 3, 4], [5, 6]])
+        e.claim_slot(0, "s1")
+        e.claim_slot(1, "s1")                                        # one session, both slots, as its agents may
+        self.assertEqual(e.slot_owner, {0: "s1", 1: "s1"})
+        self.hold(e, [[1, 2, 3, 4], []])                              # PMATCH: the engine dropped slot 1's conversation
+        e._prune_stale_owner()
+        self.assertEqual(e.slot_owner, {0: "s1"})
+        self.assertEqual(self.pick(e, [9, 9], session="s2"), 1)        # another conversation takes it through unowned
+        self.hold(e, [[], []])                                         # the owner's own slot, reclaimed too
+        e._prune_stale_owner()
+        self.assertEqual(e.slot_owner, {})
+        e.claim_slot(1, "s1")
+        e.slot_busy[1] = True                                          # mid-request: never unbound, held or not
+        e.slot_held[1] = 0
+        e._prune_stale_owner()
+        self.assertEqual(e.slot_owner, {1: "s1"})
 
     def test_another_sessions_slot_is_taken_only_when_no_unowned_one_is_free(self):
         e = self.engine(3)

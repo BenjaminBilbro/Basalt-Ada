@@ -1328,6 +1328,7 @@ class ProcessEngine:
                     attach()
                 solo_slot = None
                 with self.slot_cv:
+                    self._prune_stale_owner()      # a conversation the engine reclaimed must not keep its slot bound
                     # With slot 0 as the solo session, a solo run on another slot's state is only possible when the
                     # engine runs it there (solo_any_slot); else every conversation stays in its own slot (a solo run
                     # would copy its conversation into slot 0 over the one that slot holds) and a lone request is a
@@ -1368,6 +1369,7 @@ class ProcessEngine:
                                     self._shorter_waiting(size(), 2 if solo_slot is None else 1)):
                                 if solo_slot is None:
                                     with self.slot_cv:      # slot the partial read will wait in
+                                        self._prune_stale_owner()
                                         reserved = self.pick_slot(meets(), size(), session)
                                         if reserved is not None:
                                             self.slot_busy[reserved] = True
@@ -1424,6 +1426,7 @@ class ProcessEngine:
                                         self.admission.leave(ticket)
                                         ticket = None
                                     cur_meets = meets()
+                                    self._prune_stale_owner()   # a slot may have gone empty while this request waited
                                     slot = self.pick_slot(cur_meets, size(), session)
                                     if (ticket is not None and slot is not None
                                             and self.admission.may_go(ticket, self._resumes(slot, cur_meets, size()))):
@@ -1798,6 +1801,23 @@ class ProcessEngine:
         if session is None:
             return
         self.slot_owner[slot] = session
+
+    def _prune_stale_owner(self) -> None:
+        """pi addition (2026-12-07, for pi's subagent_parallel scheduler — NOT upstream Basalt): unbind every idle
+        slot the engine reports as holding nothing. `slot_owner` is read in exactly one place, `pick_slot`'s `mine`
+        pool, and that pool is only used when `held_prefix > 0`: a slot holding nothing was already useless to its
+        owner, so a stale binding does nothing except hide the slot from every other conversation's unowned branch.
+        That is the jam pi hit: the engine reclaimed the parent's conversation under KV pressure, the parent's next
+        request re-bound elsewhere while the reclaimed slot stayed its own, both slots ended up owned by one live
+        session, and nothing client-side can undo it — `/v1/slot_release` clears the FIRST match, which is the live
+        slot, and the next request simply re-binds it (Basalt-Ada 07afe592). Clearing a binding moves no K/V: PMATCH
+        matches a held conversation wherever it sits, exactly as `release_session` argues. Pruned at the measurement
+        rather than at the cause, so every way a slot empties is covered (engine reclaim, another conversation's
+        steal, an unload); `meets()`/`_meet` keep `slot_held` the engine's own counts. Caller holds `slot_cv` — the
+        same lock `claim_slot` and `release_session` take — and runs after `_take_control`'s PMATCH refresh."""
+        for b in list(self.slot_owner):
+            if not self.slot_busy[b] and self.slot_held[b] == 0:
+                del self.slot_owner[b]
 
     def release_session(self, session: str) -> dict:
         """pi addition (2026-12-07, for pi's subagent_parallel scheduler — NOT upstream Basalt; plan
