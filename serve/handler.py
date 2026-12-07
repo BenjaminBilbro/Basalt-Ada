@@ -655,6 +655,21 @@ def make_handler(target: Service | Router):
                     except EngineDied as e:
                         self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                     return
+                if path == "/v1/slot_release":               # pi addition (2026-12-07, for pi's subagent_parallel
+                    # scheduler): clear a finished session's slot ownership so its slot becomes unowned and the
+                    # next conversation routes to it deterministically instead of via the engine's steal branch.
+                    sid = req.get("session_id")
+                    if not isinstance(sid, str) or not sid.strip():
+                        raise ValueError("session_id: a non-empty string")
+                    out = router.shown().slot_release(sid.strip())
+                    if out.get("busy") is not None:
+                        self._json(409, {"error": {"type": "invalid_request_error",
+                                                   "message": f"slot {out['busy']} is mid-request; retry when it ends"}})
+                    elif out.get("unknown") is not None:
+                        self._json(200, {"released": None, "note": f"no slot is owned by {sid.strip()!r}"})
+                    else:
+                        self._json(200, {"released": out.get("released")})
+                    return
                 requested = req.get("model")
                 # llama.cpp's tokenizer routes name no model: the shown one's tokenizer, as /props describes it
                 self.svc = router.shown() if requested is None and path in ("/tokenize", "/detokenize") else \

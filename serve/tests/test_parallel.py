@@ -1172,6 +1172,52 @@ class ParallelService(unittest.TestCase):
         rows = self.get("/slots")
         self.assertEqual([r.get("session") for r in rows], ["s1", None])
 
+    # --- /v1/slot_release (pi addition): the scheduler's deterministic-release path.
+    # Binding is driven through the engine's own claim_slot (the production end-to-end binding is proven
+    # live: the parent session and a curl'd x-session-affinity both appear in /slots); the fake batch engine
+    # here does not reproduce production's solo-vs-batch claim timing, so these tests pin the state directly.
+
+    def _post(self, path, obj):
+        req = urllib.request.Request(self.base + path, data=json.dumps(obj).encode(),
+                                     headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return r.status, json.loads(r.read().decode())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read().decode())
+
+    def test_slot_release_frees_the_slot_and_keeps_the_held_conversation(self):
+        self.start(2)
+        self.engine.claim_slot(0, "s-rel")
+        self.engine._hold(0, 4096)                          # a held conversation, as a finished request leaves one
+        rows = self.get("/slots")
+        self.assertEqual(rows[0]["session"], "s-rel")
+        code, out = self._post("/v1/slot_release", {"session_id": "s-rel"})
+        self.assertEqual(code, 200)
+        self.assertEqual(out["released"], 0)
+        rows = self.get("/slots")
+        self.assertIsNone(rows[0]["session"])               # unowned: the next child routes here deterministically
+        self.assertEqual(rows[0]["ctx_used"], 4096)         # the held conversation survives for PMATCH warm reuse
+        self.assertEqual(self.engine.slot_owner, {})        # and ownership is gone at the source, not just in the view
+        code, out = self._post("/v1/slot_release", {"session_id": "nobody"})
+        self.assertEqual((code, out["released"]), (200, None))   # unknown sessions are not an error (idempotent)
+        self.assertIn("note", out)
+        for bad in ({}, {"session_id": "  "}, {"session_id": 7}):
+            code, _ = self._post("/v1/slot_release", bad)
+            self.assertEqual(code, 400)
+
+    def test_slot_release_refuses_a_slot_mid_request(self):
+        self.start(2)
+        self.engine.claim_slot(1, "s-busy")
+        self.engine.slot_busy[1] = True                     # mid-request: refuse, the caller retries when it ends
+        code, out = self._post("/v1/slot_release", {"session_id": "s-busy"})
+        self.assertEqual(code, 409)
+        self.assertIn("mid-request", out["error"]["message"])
+        self.assertEqual(self.engine.slot_owner.get(1), "s-busy")   # the binding survives the refusal
+        self.engine.slot_busy[1] = False
+        code, out = self._post("/v1/slot_release", {"session_id": "s-busy"})
+        self.assertEqual((code, out["released"]), (200, 1))         # once free, the same call succeeds
+
 
 class SessionAffinity(PickSlot):
     """A session header keeps a conversation in its own slot, so the next turn continues the K/V already there."""

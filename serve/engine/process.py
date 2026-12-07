@@ -1799,6 +1799,23 @@ class ProcessEngine:
             return
         self.slot_owner[slot] = session
 
+    def release_session(self, session: str) -> dict:
+        """pi addition (2026-12-07, for pi's subagent_parallel scheduler — NOT upstream Basalt; plan
+        ~/.pi/agent/plans/subagent-parallel.md): clear the ownership binding of the slot `session` holds, leaving
+        its held conversation (KV, parked or not) exactly where it is. The freed slot becomes unowned, so the next
+        conversation routes to it through pick_slot's unowned rule — before the steal branch is ever considered —
+        and PMATCH can still warm-reuse whatever prefix the slot holds. A slot mid-request is not released
+        ({"busy": slot}; the caller retries when the request ends); an unknown session is ({"unknown": session}).
+        Ownership is not re-bound: the released session's own next request simply picks a slot again."""
+        with self.slot_cv:
+            for b in range(self.batch):
+                if self.slot_owner.get(b) == session:
+                    if self.slot_busy[b]:
+                        return {"busy": b}
+                    del self.slot_owner[b]
+                    return {"released": b}
+        return {"unknown": session}
+
     def slot_view(self) -> list[dict]:
         """Per batch slot: the thread whose request runs in it (None when idle), the tokens it holds for the
         next turn, and the session the slot is bound to (the pi addition below)."""

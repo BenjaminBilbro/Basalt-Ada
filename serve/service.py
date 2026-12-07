@@ -550,6 +550,15 @@ class Service:
             return {"pending": dict(self.vram_queued) if self.vram_queued is not None else None,
                     "applied": dict(self.vram_applied) if self.vram_applied else None, "error": self.vram_error}
 
+    def slot_release(self, session: str) -> dict:
+        """POST /v1/slot_release (pi addition, 2026-12-07, for pi's subagent_parallel scheduler): clear the slot
+        ownership of a finished session so its slot becomes unowned and the next child routes to it deterministically
+        instead of through the engine's steal-and-evict branch. The held conversation is left intact for PMATCH
+        warm reuse. See ProcessEngine.release_session."""
+        if not hasattr(self.engine, "release_session"):
+            raise ValueError("this engine cannot release slot ownership")
+        return self.engine.release_session(session)
+
     def _say_died(self, e: Exception) -> None:
         """Print the server-window line for an engine that ended mid-request."""
         note = self.engine.death_note() if hasattr(self.engine, "death_note") else ""
