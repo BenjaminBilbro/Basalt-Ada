@@ -661,7 +661,18 @@ def make_handler(target: Service | Router):
                     sid = req.get("session_id")
                     if not isinstance(sid, str) or not sid.strip():
                         raise ValueError("session_id: a non-empty string")
-                    out = router.shown().slot_release(sid.strip())
+                    req_model = req.get("model")
+                    if isinstance(req_model, str) and req_model.strip():
+                        target = router.service_for(req_model.strip())
+                        if target is None:
+                            self._json(200, {"released": None, "note": f"unknown model {req_model.strip()!r}"})
+                            return
+                        if not target.loaded():
+                            self._json(200, {"released": None, "note": f"model {target.model!r} is not loaded"})
+                            return
+                        out = target.slot_release(sid.strip())
+                    else:
+                        out = router.shown().slot_release(sid.strip())
                     if out.get("busy") is not None:
                         self._json(409, {"error": {"type": "invalid_request_error",
                                                    "message": f"slot {out['busy']} is mid-request; retry when it ends"}})
