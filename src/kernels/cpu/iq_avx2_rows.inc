@@ -217,19 +217,22 @@ template <> struct Fmt32<23> {   // IQ4_XS: d, scales_h, scales_l[4], qs[128] - 
     // ggml's ggml_vec_dot_iq4_xs_q8_K: the same 16-value codebook as IQ4_NL, but each of the eight 32-value
     // sub-blocks carries its own 6-bit scale, read as two nibbles of scales_l[p] plus two bits of scales_h, and
     // used SIGNED as (ls - 32).  The scale therefore folds into the int16 operand of madd_epi16 instead of
-    // becoming a float multiply per sub-block, and the codebook sign is carried the way iq4nl_rows does it.
+    // becoming a float multiply per sub-block.  kvalues_iq4nl is non-zero with 0..7 < 0 and 8..15 > 0, so two
+    // 256-bit vpshufb lookups emit |w| and sign(w) directly without a cross-lane vinserti128 or double vpsignb.
     static constexpr int bytes = 136;
     static constexpr float K = 1.0f;
     static inline void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
         const int H = 2 * j + half;   // the eight 32-value sub-blocks, in the order the activation bytes come
-        const __m128i values = _mm_loadu_si128((const __m128i*) kvalues_iq4nl);
-        const __m128i bits = _mm_loadu_si128((const __m128i*) (b + 8 + 16 * H));
-        const __m128i m4 = _mm_set1_epi8(0x0f);
-        const __m256i q4 = _mm256_inserti128_si256(
-            _mm256_castsi128_si256(_mm_shuffle_epi8(values, _mm_and_si128(bits, m4))),
-            _mm_shuffle_epi8(values, _mm_and_si128(_mm_srli_epi16(bits, 4), m4)), 1);
-        g   = _mm256_sign_epi8(q4, q4);                       // |w|, the unsigned operand of maddubs
-        sgn = _mm256_sign_epi8(_mm256_set1_epi8(1), q4);      // w's sign, applied to the activation
+        alignas(16) static constexpr uint8_t kabs[16] = {127, 104, 83, 65, 49, 35, 22, 10, 1, 13, 25, 38, 53, 69, 89, 113};
+        alignas(16) static constexpr int8_t  ksgn[16] = {-1, -1, -1, -1, -1, -1, -1, -1, 1, 1, 1, 1, 1, 1, 1, 1};
+        const __m256i vabs = _mm256_broadcastsi128_si256(_mm_load_si128((const __m128i*) kabs));
+        const __m256i vsgn = _mm256_broadcastsi128_si256(_mm_load_si128((const __m128i*) ksgn));
+        const __m256i m4 = _mm256_set1_epi8(0x0f);
+        const __m256i nibble = _mm256_setr_epi32(0, 0, 0, 0, 4, 4, 4, 4);
+        const __m256i bits = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) (b + 8 + 16 * H)));
+        const __m256i idx = _mm256_and_si256(_mm256_srlv_epi32(bits, nibble), m4);
+        g   = _mm256_shuffle_epi8(vabs, idx);                 // |w|, the unsigned operand of maddubs
+        sgn = _mm256_shuffle_epi8(vsgn, idx);                 // w's sign, applied to the activation
         const int ls = ((b[4 + (H >> 1)] >> (4 * (H & 1))) & 0xf) | (((u16(b + 2) >> (2 * H)) & 3) << 4);
         sc = _mm256_set1_epi16((short) (ls - 32));
     }
@@ -695,30 +698,54 @@ inline void iq4nl_pass(const uint8_t* row0, size_t row_bytes, int nb, const bloc
     for (int ib = 0; ib < nb; ++ib) {
         for (const uint8_t* lim = row0 + (size_t) (ib + 1) * R * sizeof(block_iq4_nl) + prefetch_ahead; pf < lim; pf += 64)
             _mm_prefetch((const char*) pf, _MM_HINT_T0);
-        __m256i q8[NT];
-        __m256 dyv[NT];
-        for (int t = 0; t < NT; ++t) {
-            q8[t] = _mm256_loadu_si256((const __m256i*) y[t][ib].qs);
-            dyv[t] = _mm256_broadcast_ss(dy + t * iq4nl_max_blocks + ib);
-        }
-        for (int i = 0; i < R; ++i) {
-            const uint8_t* blk = row0 + (size_t) i * row_bytes + (size_t) ib * sizeof(block_iq4_nl);
+        if constexpr (R == 1) {
+            // Single-row pass: stream each token's activation on the fly so NT=4..6 stays inside AVX2's 16 YMM regs.
+            const uint8_t* blk = row0 + (size_t) ib * sizeof(block_iq4_nl);
             const __m256i bits = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) (blk + 2)));
             const __m256i q4 = _mm256_shuffle_epi8(values, _mm256_and_si256(_mm256_srlv_epi32(bits, nibble), m4b));
-            // lane 0 of the conversion is d; the other lanes hold nibble bytes and are not used
             const __m256 dx = _mm256_broadcastss_ps(_mm_cvtph_ps(_mm_loadl_epi64((const __m128i*) blk)));
 #if BASALT_IQ_VNNI
             for (int t = 0; t < NT; ++t) {
-                const __m256i p = _mm256_dpbusd_avx_epi32(seed[t * iq4nl_max_blocks + ib], q4, q8[t]);
-                acc[i][t] = _mm256_fmadd_ps(_mm256_mul_ps(dx, dyv[t]), _mm256_cvtepi32_ps(p), acc[i][t]);
+                const __m256i q8t = _mm256_loadu_si256((const __m256i*) y[t][ib].qs);
+                const __m256 dyt = _mm256_broadcast_ss(dy + t * iq4nl_max_blocks + ib);
+                const __m256i p = _mm256_dpbusd_avx_epi32(seed[t * iq4nl_max_blocks + ib], q4, q8t);
+                acc[0][t] = _mm256_fmadd_ps(_mm256_mul_ps(dx, dyt), _mm256_cvtepi32_ps(p), acc[0][t]);
             }
 #else
-            const __m256i aq = _mm256_sign_epi8(q4, q4);   // |w|: the unsigned operand of maddubs
+            const __m256i aq = _mm256_sign_epi8(q4, q4);
             for (int t = 0; t < NT; ++t) {
-                const __m256i p = iq_dot4(aq, _mm256_sign_epi8(q8[t], q4));
-                acc[i][t] = _mm256_fmadd_ps(_mm256_mul_ps(dx, dyv[t]), _mm256_cvtepi32_ps(p), acc[i][t]);
+                const __m256i q8t = _mm256_loadu_si256((const __m256i*) y[t][ib].qs);
+                const __m256 dyt = _mm256_broadcast_ss(dy + t * iq4nl_max_blocks + ib);
+                const __m256i p = iq_dot4(aq, _mm256_sign_epi8(q8t, q4));
+                acc[0][t] = _mm256_fmadd_ps(_mm256_mul_ps(dx, dyt), _mm256_cvtepi32_ps(p), acc[0][t]);
             }
 #endif
+        } else {
+            __m256i q8[NT];
+            __m256 dyv[NT];
+            for (int t = 0; t < NT; ++t) {
+                q8[t] = _mm256_loadu_si256((const __m256i*) y[t][ib].qs);
+                dyv[t] = _mm256_broadcast_ss(dy + t * iq4nl_max_blocks + ib);
+            }
+            for (int i = 0; i < R; ++i) {
+                const uint8_t* blk = row0 + (size_t) i * row_bytes + (size_t) ib * sizeof(block_iq4_nl);
+                const __m256i bits = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) (blk + 2)));
+                const __m256i q4 = _mm256_shuffle_epi8(values, _mm256_and_si256(_mm256_srlv_epi32(bits, nibble), m4b));
+                // lane 0 of the conversion is d; the other lanes hold nibble bytes and are not used
+                const __m256 dx = _mm256_broadcastss_ps(_mm_cvtph_ps(_mm_loadl_epi64((const __m128i*) blk)));
+#if BASALT_IQ_VNNI
+                for (int t = 0; t < NT; ++t) {
+                    const __m256i p = _mm256_dpbusd_avx_epi32(seed[t * iq4nl_max_blocks + ib], q4, q8[t]);
+                    acc[i][t] = _mm256_fmadd_ps(_mm256_mul_ps(dx, dyv[t]), _mm256_cvtepi32_ps(p), acc[i][t]);
+                }
+#else
+                const __m256i aq = _mm256_sign_epi8(q4, q4);   // |w|: the unsigned operand of maddubs
+                for (int t = 0; t < NT; ++t) {
+                    const __m256i p = iq_dot4(aq, _mm256_sign_epi8(q8[t], q4));
+                    acc[i][t] = _mm256_fmadd_ps(_mm256_mul_ps(dx, dyv[t]), _mm256_cvtepi32_ps(p), acc[i][t]);
+                }
+#endif
+            }
         }
     }
     for (int i = 0; i < R; ++i)
@@ -824,15 +851,17 @@ void BASALT_IQ_EXPORT(iq4nl256_down_rows)(const uint8_t* w, size_t row_bytes, in
                            iq4nl_max_blocks * QK4_NL, QK4_NL);
         std::exit(1);
     }
-    for (int t0 = 0; t0 < nt; t0 += 4) {
-        const int k = nt - t0 < 4 ? nt - t0 : 4;
-        const block_q8_0* y[4];
+    for (int t0 = 0; t0 < nt; t0 += 6) {
+        const int k = nt - t0 < 6 ? nt - t0 : 6;
+        const block_q8_0* y[6];
         for (int t = 0; t < k; ++t) y[t] = (const block_q8_0*) hq[t0 + t];
         switch (k) {
             case 1: iq4nl_rows<4, 1>(w, row_bytes, n, y, out + t0, r0, r1); break;
             case 2: iq4nl_rows<2, 2>(w, row_bytes, n, y, out + t0, r0, r1); break;
             case 3: iq4nl_rows<2, 3>(w, row_bytes, n, y, out + t0, r0, r1); break;
             case 4: iq4nl_rows<1, 4>(w, row_bytes, n, y, out + t0, r0, r1); break;
+            case 5: iq4nl_rows<1, 5>(w, row_bytes, n, y, out + t0, r0, r1); break;
+            case 6: iq4nl_rows<1, 6>(w, row_bytes, n, y, out + t0, r0, r1); break;
             default: break;
         }
     }
