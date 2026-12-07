@@ -2,8 +2,10 @@
 video becomes (per two-frame group its time and its pad run, in place of the template's marker)."""
 from __future__ import annotations
 
+import base64
 import contextlib
 import io
+import json
 import subprocess
 import sys
 import tempfile
@@ -95,6 +97,54 @@ class Shapes(unittest.TestCase):
         msgs = input_messages({"input": [{"role": "user", "content": [
             {"type": "input_text", "text": "what"}, {"type": "input_video", "video_url": "https://x/a.mp4", "fps": 0.5}]}]})
         self.assertEqual(self.item(msgs), {"type": "video", "source": "https://x/a.mp4", "fps": 0.5})
+
+
+def _ref_url(obj) -> str:
+    return "data:video/x-basalt-ref;base64," + base64.b64encode(json.dumps(obj).encode("utf-8")).decode("ascii")
+
+
+class VideoRef(unittest.TestCase):
+    """pi's read_video tool sends a clip as an image_url part whose data: URL is video/x-basalt-ref over
+    base64(JSON {path, fps?, max_frames?}); _parts_of unwraps it into the very item a video_url part would make."""
+
+    def item(self, part):
+        msgs, _, _ = openai_to_messages({"messages": [{"role": "user", "content": [{"type": "text", "text": "look"}, part]}]})
+        items = media_of(msgs)
+        self.assertEqual(len(items), 1)
+        return items[0]
+
+    @staticmethod
+    def ref_part(obj):
+        return {"type": "image_url", "image_url": {"url": _ref_url(obj)}}
+
+    def test_same_item_as_a_video_url_part(self):
+        # the identical internal item means the identical downstream source policy, encode and splice: no bypass.
+        self.assertEqual(self.item(self.ref_part({"path": "C:/vids/a.mp4"})),
+                         self.item({"type": "video_url", "video_url": {"url": "C:/vids/a.mp4"}}))
+        self.assertEqual(self.item(self.ref_part({"path": "a.mp4", "fps": 0.5, "max_frames": 16})),
+                         self.item({"type": "video_url", "video_url": {"url": "a.mp4"}, "fps": 0.5, "max_frames": 16}))
+
+    def test_options_carry(self):
+        self.assertEqual(self.item(self.ref_part({"path": "a.mp4", "fps": 0.5, "max_frames": 16})),
+                         {"type": "video", "source": "a.mp4", "fps": 0.5, "max_frames": 16, "role": "user"})
+
+    def test_plain_image_unchanged(self):
+        part = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA="}}
+        self.assertEqual(self.item(part), {"type": "image", "source": "data:image/png;base64,AAA=", "role": "user"})
+
+    def test_malformed_refs_are_value_errors(self):
+        b64 = lambda s: "data:video/x-basalt-ref;base64," + base64.b64encode(s).decode("ascii")
+        bad = ("data:video/x-basalt-ref;base64,!!!!",                        # not base64
+               b64(b"not json"),
+               b64(b"[1, 2]"),                                              # not an object
+               b64(b'{"fps": 1}'),                                          # no path
+               b64(b'{"path": "  "}'),                                       # blank path
+               b64(b'{"path": 7}'),                                          # wrong type
+               b64(b'{"path": "a.mp4", "fps": true}'))                       # bool is not a number
+        for url in bad:
+            with self.subTest(url=url[-40:]):
+                with self.assertRaises(ValueError):
+                    self.item({"type": "image_url", "image_url": {"url": url}})
 
 
 class Prompt(unittest.TestCase):

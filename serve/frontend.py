@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import base64
 import functools
 import json
 import re
@@ -84,6 +85,10 @@ def _text_of(content) -> str:
 IMAGE_PARTS = ("image_url", "input_image", "image")
 VIDEO_PARTS = ("video_url", "input_video", "video")
 VIDEO_OPTIONS = ("fps", "max_frames")         # a video part's own sampling, as vLLM takes them
+# pi's read_video tool sends its clip as an image part whose data: URL is this mime over
+# base64(JSON {"path": str, "fps"?: number, "max_frames"?: int}); _basalt_video_ref unwraps it into a video item.
+VIDEO_REF_MIME = "video/x-basalt-ref"
+VIDEO_REF_HEAD = "data:" + VIDEO_REF_MIME + ";base64,"
 
 # client spellings of a thinking level -> minimal, low, medium, high, max or none; a dialect says what its template takes
 # for each (minimal is thinking off for a template with no such level: Service.thinking_kwargs)
@@ -193,6 +198,31 @@ def _video_item(part: dict) -> dict:
     return item
 
 
+def _basalt_video_ref(source: str) -> dict | None:
+    """An image part's source that is a video/x-basalt-ref data: URL becomes the video it names: the URL's payload is
+    base64(JSON {"path": str, "fps"?: number, "max_frames"?: int}) and the item is that path with the sampling it
+    asks for, exactly what a video_url part would have produced. Anything else is None and the part stays an image.
+    A malformed ref is a ValueError, so the client gets a 400 with its message."""
+    if not isinstance(source, str) or not source.lower().startswith(VIDEO_REF_HEAD):
+        return None
+    payload = "".join(source[len(VIDEO_REF_HEAD):].split())
+    try:
+        ref = json.loads(base64.b64decode(payload, validate=True).decode("utf-8"))
+    except Exception:
+        raise ValueError(f"invalid {VIDEO_REF_MIME} payload: not base64 of a JSON object") from None
+    if not isinstance(ref, dict) or not isinstance(ref.get("path"), str) or not ref["path"].strip():
+        raise ValueError(f"invalid {VIDEO_REF_MIME} payload: needs a non-empty \"path\"")
+    item = {"type": "video", "source": ref["path"]}
+    for key in VIDEO_OPTIONS:
+        value = ref.get(key)
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"invalid {VIDEO_REF_MIME} payload: {key} must be a number")
+        item[key] = value
+    return item
+
+
 def _parts_of(content):
     """The one form of message and tool result content in every API: a string without images or videos, else its list
     of text, image and video items. Documents become their text and page images first."""
@@ -207,7 +237,9 @@ def _parts_of(content):
         if not isinstance(part, dict):
             continue
         if part.get("type") in IMAGE_PARTS:
-            items.append({"type": "image", "source": _image_source(part)})
+            src = _image_source(part)
+            ref = _basalt_video_ref(src)
+            items.append(ref if ref is not None else {"type": "image", "source": src})
         elif part.get("type") in VIDEO_PARTS:
             items.append(_video_item(part))
         elif part.get("type") in ("text", "input_text", None) and "text" in part:
