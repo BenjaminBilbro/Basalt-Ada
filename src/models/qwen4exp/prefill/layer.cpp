@@ -5,6 +5,7 @@
 #include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
+#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
 #include <algorithm>
@@ -109,7 +110,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         for (size_t k = 0; half == 0 && k < owner.df_layers_.size() && owner.df_taps_ != nullptr; ++k)
             if (owner.df_layers_[k] + 1 == l) tap = (int) k;
         // the FP32 rows: the taps, and the BF16 path's FFN half; the int8 path's FFN half reads mixed_h (m.mixed32())
-        float* mixed32 = tap < 0 ? nullptr : m.mixed;
+        float* mixed32 = (tap < 0 || owner.df_tap_hc_mean_) ? nullptr : m.mixed;
         m.mixed32_ok = mixed32 != nullptr;
         uint16_t* const mixed_bf = half == 0 && core::is_qsa_layer(g, l) && qsa_reads_fp16_only(v) ? nullptr : m.mixed_bf;
         if (bf)
@@ -125,9 +126,14 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                         mixed32, mixed_bf, m.mixed_h, T, m.cs);
         if (tap >= 0) {   // the chunk's last rows
             const int64_t nt = owner.dflash2_tap_rows(T);
-            cudaMemcpy2DAsync(owner.df_taps_ + (size_t) tap * N, (size_t) owner.df_ld_ * sizeof(float),
-                              m.mixed + (size_t) (T - nt) * N, (size_t) N * sizeof(float), (size_t) N * sizeof(float),
-                              (size_t) nt, cudaMemcpyDeviceToDevice, m.cs);
+            if (owner.df_tap_hc_mean_)
+                basalt::kernels::hc_mean_bf16_to_f32_strided(m.Rb + (size_t) (T - nt) * D,
+                                                             owner.df_taps_ + (size_t) tap * N,
+                                                             owner.df_ld_, N, (int) HC, (int) nt, m.cs);
+            else
+                cudaMemcpy2DAsync(owner.df_taps_ + (size_t) tap * N, (size_t) owner.df_ld_ * sizeof(float),
+                                  m.mixed + (size_t) (T - nt) * N, (size_t) N * sizeof(float), (size_t) N * sizeof(float),
+                                  (size_t) nt, cudaMemcpyDeviceToDevice, m.cs);
         }
 
         if (half == 0 && !core::is_qsa_layer(g, l)) {
@@ -181,6 +187,12 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         for (size_t k = 0; k < owner.df_layers_.size(); ++k)
             if ((int) k == last_layer_tap_slot(l, g.n_layers, owner.df_layers_)) {
                 const int64_t nt = owner.dflash2_tap_rows(T);
+                if (nt > 0 && owner.df_tap_hc_mean_) {
+                    basalt::kernels::hc_mean_bf16_to_f32_strided(m.Rb + (size_t) (T - nt) * D,
+                                                                 owner.df_taps_ + (size_t) k * N,
+                                                                 owner.df_ld_, N, (int) HC, (int) nt, m.cs);
+                    break;
+                }
                 const core::WeightRef *hn = m.wt->find("output_hc_norm.weight"), *hd = m.wt->find("output_hc_down.weight"),
                                       *hu = m.wt->find("output_hc_up.weight");
                 if (nt > 0 && hn && hd && hu) {

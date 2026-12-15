@@ -220,5 +220,9 @@ void dense_steps(const int32_t* cells, int n, int32_t* steps, void* stream);
 /// A sliding attention window: for `n` step records (kStepCount ints each, n_kv at [1]) the selection becomes the
 /// last `window` cells: ids[q * ids_stride + j] = max(0, n_kv - window) + j and the record's width = the count.
 void window_ids(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_stride, void* stream);
+/// Mean across the `hc` hyper-connection streams of `R` ([n_tok, hc, n_embd]) into strided `dst` (row stride `dst_ld`).
+void hc_mean_f32_strided(const float* R, float* dst, int64_t dst_ld, int64_t n_embd, int hc, int n_tok, void* stream);
+void hc_mean_bf16_to_f32_strided(const uint16_t* Rb, float* dst, int64_t dst_ld, int64_t n_embd, int hc, int n_tok,
+                                 void* stream);
 
 }  // namespace basalt::kernels

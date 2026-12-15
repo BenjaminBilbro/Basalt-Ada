@@ -81,11 +81,12 @@ public:
     void set_head_chunk(int64_t tokens) { head_chunk_ = tokens; }
     /// The block drafter's taps: when a chunk completes layer l (one of `layers`, slot k), the mean of the streams of its
     /// last min(T, rows) rows goes to taps + r * ld + k * n_embd (r from 0); on_chunk reads them.  Null: none.
-    void set_dflash2_taps(float* taps, int64_t ld, int64_t rows, std::vector<int> layers) {
+    void set_dflash2_taps(float* taps, int64_t ld, int64_t rows, std::vector<int> layers, bool tap_hc_mean = false) {
         df_taps_ = taps;
         df_ld_ = ld;
         df_rows_ = rows;
         df_layers_ = std::move(layers);
+        df_tap_hc_mean_ = tap_hc_mean;
     }
     /// The DMTP drafter's taps: the same rows for its target layers, in place of the dflash2 drafter's.
     void set_dmtp_taps(float* taps, int64_t ld, int64_t rows, std::vector<int> layers) {
@@ -239,6 +240,7 @@ private:
     float* df_taps_ = nullptr;   ///< set_dflash2_taps
     int64_t df_ld_ = 0, df_rows_ = 0;
     std::vector<int> df_layers_;
+    bool df_tap_hc_mean_ = false;
     Prefill* next_ = nullptr;
     bool single_chunk_ = false;         ///< a later stage: the prompt is one chunk (set by the stage before)
     const float* hand_in_ = nullptr;    ///< the previous stage's rows of the chunk being read (host, pinned)
