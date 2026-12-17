@@ -342,6 +342,8 @@ private:
     std::vector<std::pair<int32_t, int32_t>> xq_released{};
     std::vector<std::pair<int32_t, int32_t>> xq_spare_released{};
     std::vector<uint8_t> xq_copy_ok{};
+    std::vector<uint8_t> xq_evict_ok{};
+    bool adapt_h2d_failed_{};
     bool xq_word_failed{};
     int S{};
     int S_mtp{};
@@ -529,6 +531,8 @@ private:
     bool adapt_stage_busy_[2]{};
     bool ensure_adapt_stage();
     void release_adapt_stage();
+    bool wait_adapt_stage_bank(int bank);
+    bool record_adapt_stage_bank(int bank);
     double bt_run{};
     double bt_commit{};
     double bt_wait0{};

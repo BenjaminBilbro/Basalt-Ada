@@ -370,9 +370,48 @@ void Engine::release_adapt_stage() {
     adapt_stage_tried_ = false;
 }
 
+bool Engine::wait_adapt_stage_bank(int bank) {
+    if (!adapt_stage_busy_[bank]) return true;
+    cudaError_t err_ev = cudaEventSynchronize(adapt_stage_ev_[bank]);
+    if (err_ev == cudaSuccess) {
+        adapt_stage_busy_[bank] = false;
+        return true;
+    }
+    (void) cudaGetLastError();
+    basalt::log::warn("basalt serve", "adaptive staging fence wait failed: %s; draining copy stream",
+                      cudaGetErrorString(err_ev));
+    cudaError_t err_st = cudaStreamSynchronize(adapt_stream);
+    if (err_st == cudaSuccess) {
+        adapt_stage_busy_[bank] = false;
+        return true;
+    }
+    (void) cudaGetLastError();
+    basalt::log::error("basalt serve", "adaptive staging stream drain failed: %s", cudaGetErrorString(err_st));
+    return false;
+}
+
+bool Engine::record_adapt_stage_bank(int bank) {
+    cudaError_t err_ev = cudaEventRecord(adapt_stage_ev_[bank], adapt_stream);
+    if (err_ev == cudaSuccess) {
+        adapt_stage_busy_[bank] = true;
+        return true;
+    }
+    (void) cudaGetLastError();
+    basalt::log::warn("basalt serve", "adaptive staging fence record failed: %s; draining copy stream",
+                      cudaGetErrorString(err_ev));
+    cudaError_t err_st = cudaStreamSynchronize(adapt_stream);
+    if (err_st == cudaSuccess) {
+        adapt_stage_busy_[bank] = false;
+        return true;
+    }
+    (void) cudaGetLastError();
+    basalt::log::error("basalt serve", "adaptive staging stream drain failed: %s", cudaGetErrorString(err_st));
+    return false;
+}
+
 bool Engine::xq_round(bool defer_copies) {
     xq_settle();
-    struct EvictCopy { uint8_t* dst; const void* src; size_t bytes; int64_t layer; int32_t slot; bool pinned; };
+    struct EvictCopy { uint8_t* dst; const void* src; size_t bytes; int64_t layer; int32_t slot; size_t xq_idx; bool pinned; };
     std::vector<EvictCopy> evicts;
     bool any_evict_pageable = false;
     const bool timing = basalt::core::diagnostics().decode_timing;
@@ -433,7 +472,7 @@ bool Engine::xq_round(bool defer_copies) {
             if (defer_copies) {
                 const bool ev_pinned = src.spare_pinned(s.lout, off, s.out);
                 any_evict_pageable |= !ev_pinned;
-                evicts.push_back({dst, xcache.device_slot(slot), bytes, s.lout, slot, ev_pinned});
+                evicts.push_back({dst, xcache.device_slot(slot), bytes, s.lout, slot, xq.size(), ev_pinned});
             } else {
                 if (cudaMemcpyAsync(dst, xcache.device_slot(slot), bytes,
                                     cudaMemcpyDeviceToHost, adapt_stream) != cudaSuccess) {
@@ -497,20 +536,10 @@ bool Engine::xq_round(bool defer_copies) {
                           (long long) xq.size(), (long long) n_noplace, (long long) n_novictim,
                           (long long) n_nomargin);
     if (!xq.empty()) {
-        if (defer_copies && !evicts.empty() && !any_evict_pageable) {
-            ver.set_post_launch([this, evicts = std::move(evicts), timing] {
-                const basalt::core::OnDevice on(0);
-                for (const EvictCopy& ev : evicts) {
-                    if (cudaMemcpyAsync(ev.dst, ev.src, ev.bytes, cudaMemcpyDeviceToHost, adapt_stream) != cudaSuccess)
-                        basalt::log::warn("basalt serve", "an eviction copy failed (layer %d, slot %d): %s",
-                                          (int) ev.layer, (int) ev.slot, cudaGetErrorString(cudaGetLastError()));
-                    else if (timing)
-                        adapt_out_bytes.fetch_add(ev.bytes, std::memory_order_relaxed);
-                }
-                cudaEventRecord(adapt_ev, adapt_stream);
-                (void) cudaStreamQuery(adapt_stream);
-            });
-        } else if (defer_copies && !evicts.empty() && ensure_adapt_stage()) {
+        xq_evict_ok.assign(xq.size(), 1);
+        if (evicts.empty()) {
+            cudaEventRecord(adapt_ev, adapt_stream);
+        } else if (defer_copies && any_evict_pageable && ensure_adapt_stage()) {
             ver.set_post_launch([this, evicts = std::move(evicts), timing] {
                 const basalt::core::OnDevice on(0);
                 const int half = adapt_stage_slots_ / 2;
@@ -518,12 +547,14 @@ bool Engine::xq_round(bool defer_copies) {
                 std::vector<StagedEvict> bank_pending[2];
                 bank_pending[0].reserve((size_t) half);
                 bank_pending[1].reserve((size_t) half);
+                bool stage_ok = true;
+                auto fail_pending = [&](int b) {
+                    for (const StagedEvict& se : bank_pending[b]) xq_evict_ok[se.ev->xq_idx] = 0;
+                    bank_pending[b].clear();
+                };
                 auto drain_bank = [&](int b) {
                     if (bank_pending[b].empty()) return;
-                    if (adapt_stage_busy_[b]) {
-                        (void) cudaEventSynchronize(adapt_stage_ev_[b]);
-                        adapt_stage_busy_[b] = false;
-                    }
+                    if (!wait_adapt_stage_bank(b)) { fail_pending(b); stage_ok = false; return; }
                     for (const StagedEvict& se : bank_pending[b]) {
                         std::memcpy(se.ev->dst, se.stage, se.ev->bytes);
                         if (timing) adapt_out_bytes.fetch_add(se.ev->bytes, std::memory_order_relaxed);
@@ -533,60 +564,59 @@ bool Engine::xq_round(bool defer_copies) {
                 int bank = 0, used = 0;
                 for (const EvictCopy& ev : evicts) {
                     if (ev.pinned) {
-                        if (cudaMemcpyAsync(ev.dst, ev.src, ev.bytes, cudaMemcpyDeviceToHost, adapt_stream) != cudaSuccess)
+                        if (cudaMemcpyAsync(ev.dst, ev.src, ev.bytes, cudaMemcpyDeviceToHost, adapt_stream) != cudaSuccess) {
+                            xq_evict_ok[ev.xq_idx] = 0;
                             basalt::log::warn("basalt serve", "an eviction copy failed (layer %d, slot %d): %s",
                                               (int) ev.layer, (int) ev.slot, cudaGetErrorString(cudaGetLastError()));
-                        else if (timing)
-                            adapt_out_bytes.fetch_add(ev.bytes, std::memory_order_relaxed);
+                        } else if (timing) adapt_out_bytes.fetch_add(ev.bytes, std::memory_order_relaxed);
                         continue;
                     }
-                    if (ev.bytes > adapt_stage_stride_) {
-                        basalt::log::warn("basalt serve", "an eviction copy failed (layer %d, slot %d): blob exceeds staging slot",
-                                          (int) ev.layer, (int) ev.slot);
+                    if (!stage_ok || ev.bytes > adapt_stage_stride_) {
+                        xq_evict_ok[ev.xq_idx] = 0;
+                        if (stage_ok)
+                            basalt::log::warn("basalt serve", "an eviction copy failed (layer %d, slot %d): blob exceeds staging slot",
+                                              (int) ev.layer, (int) ev.slot);
                         continue;
                     }
-                    if (used == 0 && adapt_stage_busy_[bank]) {
-                        (void) cudaEventSynchronize(adapt_stage_ev_[bank]);
-                        adapt_stage_busy_[bank] = false;
+                    if (used == 0 && !wait_adapt_stage_bank(bank)) {
+                        xq_evict_ok[ev.xq_idx] = 0; stage_ok = false; continue;
                     }
                     uint8_t* dst_stage = adapt_stage_ + (size_t) (bank * half + used) * adapt_stage_stride_;
                     if (cudaMemcpyAsync(dst_stage, ev.src, ev.bytes, cudaMemcpyDeviceToHost, adapt_stream) != cudaSuccess) {
+                        xq_evict_ok[ev.xq_idx] = 0;
                         basalt::log::warn("basalt serve", "an eviction copy failed (layer %d, slot %d): %s",
                                           (int) ev.layer, (int) ev.slot, cudaGetErrorString(cudaGetLastError()));
                         continue;
                     }
                     bank_pending[bank].push_back({&ev, dst_stage});
                     if (++used == half) {
-                        cudaEventRecord(adapt_stage_ev_[bank], adapt_stream);
-                        adapt_stage_busy_[bank] = true;
+                        if (!record_adapt_stage_bank(bank)) { fail_pending(bank); stage_ok = false; }
                         (void) cudaStreamQuery(adapt_stream);
-                        bank ^= 1;
-                        used = 0;
+                        bank ^= 1; used = 0;
                         drain_bank(bank);
                     }
                 }
-                if (used > 0) {
-                    cudaEventRecord(adapt_stage_ev_[bank], adapt_stream);
-                    adapt_stage_busy_[bank] = true;
-                }
+                if (used > 0 && !record_adapt_stage_bank(bank)) { fail_pending(bank); stage_ok = false; }
                 cudaEventRecord(adapt_ev, adapt_stream);
                 (void) cudaStreamQuery(adapt_stream);
                 drain_bank(bank ^ 1);
                 drain_bank(bank);
             });
-        } else if (!evicts.empty()) {
-            const basalt::core::OnDevice on(0);
-            for (const EvictCopy& ev : evicts) {
-                if (cudaMemcpyAsync(ev.dst, ev.src, ev.bytes, cudaMemcpyDeviceToHost, adapt_stream) != cudaSuccess)
-                    basalt::log::warn("basalt serve", "an eviction copy failed (layer %d, slot %d): %s",
-                                      (int) ev.layer, (int) ev.slot, cudaGetErrorString(cudaGetLastError()));
-                else if (timing)
-                    adapt_out_bytes.fetch_add(ev.bytes, std::memory_order_relaxed);
-            }
-            cudaEventRecord(adapt_ev, adapt_stream);
-            (void) cudaStreamQuery(adapt_stream);
         } else {
-            cudaEventRecord(adapt_ev, adapt_stream);
+            auto direct_evicts = [this, evicts = std::move(evicts), timing] {
+                const basalt::core::OnDevice on(0);
+                for (const EvictCopy& ev : evicts) {
+                    if (cudaMemcpyAsync(ev.dst, ev.src, ev.bytes, cudaMemcpyDeviceToHost, adapt_stream) != cudaSuccess) {
+                        xq_evict_ok[ev.xq_idx] = 0;
+                        basalt::log::warn("basalt serve", "an eviction copy failed (layer %d, slot %d): %s",
+                                          (int) ev.layer, (int) ev.slot, cudaGetErrorString(cudaGetLastError()));
+                    } else if (timing) adapt_out_bytes.fetch_add(ev.bytes, std::memory_order_relaxed);
+                }
+                cudaEventRecord(adapt_ev, adapt_stream);
+                (void) cudaStreamQuery(adapt_stream);
+            };
+            if (defer_copies && !any_evict_pageable) ver.set_post_launch(std::move(direct_evicts));
+            else direct_evicts();
         }
         xq_stage = 1;
     }
@@ -603,8 +633,14 @@ bool Engine::xq_advance(bool wait, bool defer_copies) {
     if (!nowait && !sync_event(adapt_ev, "adaptive advance sync")) return false;
     if (xq_stage == 1) {
         const bool timing = basalt::core::diagnostics().decode_timing;
+        std::vector<XSwap> kept;
+        kept.reserve(xq.size());
         for (size_t i = 0; i < xq.size(); ++i) {
             const XSwap& x = xq[i];
+            if (x.xchg && i < xq_evict_ok.size() && xq_evict_ok[i] == 0 && !src.has_resident(x.lout, x.out)) {
+                src.spare_return(x.lout, x.off);
+                continue;
+            }
             // a peer tier that dropped its own copy of the victim this round may have landed it in RAM first: the
             // victim is in RAM then, and the place taken for it goes back
             if (x.xchg && src.has_resident(x.lout, x.out)) src.spare_return(x.lout, x.off);
@@ -613,12 +649,21 @@ bool Engine::xq_advance(bool wait, bool defer_copies) {
                              (int) x.lout, (int) x.out);
                 for (size_t j = i; j < xq.size(); ++j)
                     if (xq[j].xchg) src.spare_return(xq[j].lout, xq[j].off);
+                xq = std::move(kept);
                 res_upload();
                 xq.clear();
+                xq_evict_ok.clear();
                 xq_stage = 0;
                 return false;
             }
             host_res[(size_t) x.lout * g.n_expert + x.out] = basalt::core::kNotResident;
+            kept.push_back(x);
+        }
+        xq = std::move(kept);
+        xq_evict_ok.clear();
+        if (xq.empty()) {
+            xq_stage = 0;
+            return true;
         }
         {   // the residency uploads go ahead of the incoming copies in the copy queue
             std::string perr;
@@ -666,6 +711,7 @@ bool Engine::xq_advance(bool wait, bool defer_copies) {
         }
         xq_copy_ok.assign(xq.size(), 1);
         xq_word_failed = false;
+        adapt_h2d_failed_ = false;
         if (deferred) {   // the RAM copies are queued once the next window is launched, and run beside it
             const bool all_pinned =
                 std::all_of(xq.begin(), xq.end(), [&](const XSwap& x) { return x.p2p || srcp->pinned(x.layer, x.in); });
@@ -717,12 +763,18 @@ bool Engine::xq_advance(bool wait, bool defer_copies) {
                     std::stable_sort(ord.begin(), ord.end(), [&](uint32_t a, uint32_t b) { return xq[a].layer < xq[b].layer; });
                     const int half = adapt_stage_slots_ / 2;
                     int bank = 0, used = 0;
-                    bool bank_dirty[2] = {false, false};
+                    bool stage_ok = true;
+                    std::vector<uint32_t> bank_indices[2];
+                    bank_indices[0].reserve((size_t) half);
+                    bank_indices[1].reserve((size_t) half);
                     auto flush_bank = [&](int b) {
-                        if (!bank_dirty[b]) return;
-                        cudaEventRecord(adapt_stage_ev_[b], adapt_stream);
-                        adapt_stage_busy_[b] = true;
-                        bank_dirty[b] = false;
+                        if (bank_indices[b].empty()) return;
+                        if (!record_adapt_stage_bank(b)) {
+                            for (uint32_t bi : bank_indices[b]) xq_copy_ok[bi] = 0;
+                            stage_ok = false;
+                            adapt_h2d_failed_ = true;
+                        }
+                        bank_indices[b].clear();
                     };
                     uint64_t copied = 0;
                     for (size_t k = 0; k < ord.size(); ++k) {
@@ -744,30 +796,32 @@ bool Engine::xq_advance(bool wait, bool defer_copies) {
                             } else if (timing) {
                                 copied += bytes;
                             }
-                        } else if (bytes > adapt_stage_stride_) {
+                        } else if (!stage_ok || bytes > adapt_stage_stride_) {
                             xq_copy_ok[idx] = 0;
-                            basalt::log::warn("basalt serve", "adaptive swap copy failed (layer %d, slot %d): blob exceeds staging slot",
-                                              (int) x.layer, (int) x.slot);
+                            if (stage_ok)
+                                basalt::log::warn("basalt serve", "adaptive swap copy failed (layer %d, slot %d): blob exceeds staging slot",
+                                                  (int) x.layer, (int) x.slot);
                         } else {
-                            if (used == 0 && adapt_stage_busy_[bank]) {
-                                (void) cudaEventSynchronize(adapt_stage_ev_[bank]);
-                                adapt_stage_busy_[bank] = false;
-                            }
-                            uint8_t* stage_ptr = adapt_stage_ + (size_t) (bank * half + used) * adapt_stage_stride_;
-                            std::memcpy(stage_ptr, b, bytes);
-                            if (cudaMemcpyAsync(xcache.device_slot(x.slot), stage_ptr, bytes,
-                                                cudaMemcpyHostToDevice, adapt_stream) != cudaSuccess) {
+                            if (used == 0 && !wait_adapt_stage_bank(bank)) {
                                 xq_copy_ok[idx] = 0;
-                                basalt::log::warn("basalt serve", "adaptive swap copy failed (layer %d, slot %d): %s",
-                                                  (int) x.layer, (int) x.slot, cudaGetErrorString(cudaGetLastError()));
+                                stage_ok = false;
                             } else {
-                                bank_dirty[bank] = true;
-                                if (timing) copied += bytes;
-                                if (++used == half) {
-                                    flush_bank(bank);
-                                    (void) cudaStreamQuery(adapt_stream);
-                                    bank ^= 1;
-                                    used = 0;
+                                uint8_t* stage_ptr = adapt_stage_ + (size_t) (bank * half + used) * adapt_stage_stride_;
+                                std::memcpy(stage_ptr, b, bytes);
+                                if (cudaMemcpyAsync(xcache.device_slot(x.slot), stage_ptr, bytes,
+                                                    cudaMemcpyHostToDevice, adapt_stream) != cudaSuccess) {
+                                    xq_copy_ok[idx] = 0;
+                                    basalt::log::warn("basalt serve", "adaptive swap copy failed (layer %d, slot %d): %s",
+                                                      (int) x.layer, (int) x.slot, cudaGetErrorString(cudaGetLastError()));
+                                } else {
+                                    bank_indices[bank].push_back(idx);
+                                    if (timing) copied += bytes;
+                                    if (++used == half) {
+                                        flush_bank(bank);
+                                        (void) cudaStreamQuery(adapt_stream);
+                                        bank ^= 1;
+                                        used = 0;
+                                    }
                                 }
                             }
                         }
@@ -779,7 +833,7 @@ bool Engine::xq_advance(bool wait, bool defer_copies) {
                                               cudaGetErrorString(cudaGetLastError()));
                         }
                     }
-                    if (bank_dirty[bank]) flush_bank(bank);
+                    flush_bank(bank);
                     if (timing) adapt_in_bytes.fetch_add(copied, std::memory_order_relaxed);
                     cudaEventRecord(adapt_ev, adapt_stream);
                     (void) cudaStreamQuery(adapt_stream);
@@ -791,6 +845,14 @@ bool Engine::xq_advance(bool wait, bool defer_copies) {
         }
         xq_stage = 2;
         return true;
+    }
+    if (adapt_h2d_failed_) {
+        adapt_h2d_failed_ = false;
+        xq.clear();
+        xq_copy_ok.clear();
+        xq_word_failed = false;
+        xq_stage = 0;
+        return false;
     }
     // with the landed words the incoming experts are resident from the next window on while their copies land:
     // its gate/up launches wait for them, and what needs them done waits in xq_settle
