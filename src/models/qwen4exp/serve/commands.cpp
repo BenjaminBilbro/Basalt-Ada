@@ -173,6 +173,7 @@ Engine::~Engine() {
         (void) cudaDeviceSynchronize();
         for (cudaEvent_t event : loan_return_.events) cudaEventDestroy(event);
         if (loan_return_.stream != nullptr) cudaStreamDestroy(loan_return_.stream);
+        release_adapt_stage();
         if (adapt_ev != nullptr) { cudaEventDestroy(adapt_ev); adapt_ev = nullptr; }
         if (p2p_ev != nullptr) { cudaEventDestroy(p2p_ev); p2p_ev = nullptr; }
         if (adapt_stream != nullptr) { cudaStreamDestroy(adapt_stream); adapt_stream = nullptr; }

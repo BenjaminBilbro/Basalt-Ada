@@ -519,6 +519,16 @@ private:
         if (ba_job) ba_thr.join();
         ba_job = false;
     }
+    // Lazy double-buffered pinned staging for pageable adaptive swaps so ba_thr never issues pageable DMA beside live windows.
+    static constexpr int kAdaptStageSlots = 32;
+    uint8_t* adapt_stage_{};
+    size_t adapt_stage_stride_{};
+    int adapt_stage_slots_{};
+    bool adapt_stage_tried_{};
+    cudaEvent_t adapt_stage_ev_[2]{};
+    bool adapt_stage_busy_[2]{};
+    bool ensure_adapt_stage();
+    void release_adapt_stage();
     double bt_run{};
     double bt_commit{};
     double bt_wait0{};

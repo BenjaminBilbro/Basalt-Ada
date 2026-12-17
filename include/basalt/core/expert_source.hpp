@@ -379,6 +379,8 @@ public:
     int64_t spares_free() const { return (int64_t) spare_free_.size(); }
     /// A free place for `layer`'s blob (or `expert`'s exact v8 size when `expert >= 0`), or nullptr.
     uint8_t* spare_take(int64_t layer, uint64_t& off, int64_t expert = -1);
+    /// Whether the spare place at `off` returned by `spare_take` is pinned host memory.
+    bool spare_pinned(int64_t layer, uint64_t off, int64_t expert = -1) const;
     /// `out` (held by no place) is read from the place at `off` from now on.
     bool spare_land(int64_t layer, int64_t out, uint64_t off);
     /// `in`'s place is free (it is resident on the GPU now).
@@ -491,6 +493,7 @@ private:
     uint64_t homes_start() const { return complement_bytes_ + top_bytes_; }
     /// The host address of a blob of `bytes` at offset `off` (either region), or nullptr.
     const uint8_t* host_at(uint64_t off, uint64_t bytes) const;
+    bool offset_pinned(uint64_t off, uint64_t bytes) const;
     std::vector<uint64_t> complement_offsets_;
     bool complement_pinned_ = false;
     bool unpinned_ = false;                   ///< SLEEP dropped the copy's registration; WAKE puts it back
