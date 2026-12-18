@@ -633,10 +633,9 @@ bool Engine::xq_advance(bool wait, bool defer_copies) {
     if (!nowait && !sync_event(adapt_ev, "adaptive advance sync")) return false;
     if (xq_stage == 1) {
         const bool timing = basalt::core::diagnostics().decode_timing;
-        std::vector<XSwap> kept;
-        kept.reserve(xq.size());
+        size_t kept_n = 0;
         for (size_t i = 0; i < xq.size(); ++i) {
-            const XSwap& x = xq[i];
+            const XSwap x = xq[i];
             if (x.xchg && i < xq_evict_ok.size() && xq_evict_ok[i] == 0 && !src.has_resident(x.lout, x.out)) {
                 src.spare_return(x.lout, x.off);
                 continue;
@@ -649,7 +648,6 @@ bool Engine::xq_advance(bool wait, bool defer_copies) {
                              (int) x.lout, (int) x.out);
                 for (size_t j = i; j < xq.size(); ++j)
                     if (xq[j].xchg) src.spare_return(xq[j].lout, xq[j].off);
-                xq = std::move(kept);
                 res_upload();
                 xq.clear();
                 xq_evict_ok.clear();
@@ -657,9 +655,10 @@ bool Engine::xq_advance(bool wait, bool defer_copies) {
                 return false;
             }
             host_res[(size_t) x.lout * g.n_expert + x.out] = basalt::core::kNotResident;
-            kept.push_back(x);
+            if (kept_n != i) xq[kept_n] = x;
+            ++kept_n;
         }
-        xq = std::move(kept);
+        xq.resize(kept_n);
         xq_evict_ok.clear();
         if (xq.empty()) {
             xq_stage = 0;
